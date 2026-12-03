@@ -457,11 +457,16 @@ test('me_inbox: two references at once is refused, and nothing is sent', async (
   assert.equal(load.requests.length, 0, 'an ambiguous lookup must not reach the endpoint');
 });
 
-test('the manifest declares the turn subscription, the resident launch and the notice capability', async () => {
-  // The three fields are the plugin's whole reason for being resident: without them the turn
-  // counter never runs, and a manifest that only promises tools would be a lie about the
-  // behaviour (the same reason the marketplace brief had to be corrected once).
-  assert.deepEqual(MANIFEST.subscribe, { topics: ['turn'] });
+test('the manifest declares turn + tool-execution subscriptions, the compose hook, resident launch and notice', async () => {
+  // The fields are the plugin's whole reason for being resident: without the turn counter the
+  // checkpoint reminder never runs; without `tool-execution` + the `will-compose-context` hook
+  // the failure mode cannot exist (2026-12-03: the official channel was missing it, while the
+  // community channel had shipped it — a manifest that only promises `turn` is a lie about the
+  // behaviour, the same reason the marketplace brief had to be corrected once).
+  assert.deepEqual(MANIFEST.subscribe, {
+    topics: ['turn', 'tool-execution'],
+    hooks: ['will-compose-context'],
+  });
   assert.equal(MANIFEST.launch, 'resident');
   assert.equal(MANIFEST.notify, true);
 });
@@ -1045,4 +1050,96 @@ test('the tracked session list stays bounded', async () => {
   const count = Object.keys(state.sessions || {}).length;
   assert.ok(count > 0, 'the current session must survive');
   assert.ok(count <= 20, `the tracked session list must stay bounded, got ${count}`);
+});
+
+/* ---------- failure 模式（2026-12-03 新增） ----------
+ * 官方通道此前完全没有 failure 模式：工具调用失败后不会提醒「重试前先查」。
+ * 这组测试锁三件事：
+ *   1. 失败的 tool-result 被记进 session.failures，并置 searchDue；
+ *   2. 下一轮 will-compose-context 真的产出 blocks（不是只有计数）；
+ *   3. 注入失败/跳过时留下可观测痕迹（injectAttempts / lastSkipReason），
+ *      且 hook_health 能通过工具返回暴露给调用方 —— 这是 MisakaNet#6177 的诉求。
+ */
+
+const failedTool = (toolUseId, text) => ({
+  type: 'event',
+  name: 'tool-execution',
+  data: {
+    sessionId: 's-failure',
+    eventType: 'tool_result',
+    payload: { toolUseId, summary: text, exit_code: 2 },
+  },
+});
+
+test('a failed tool result is remembered and marks a search as due', async () => {
+  const load = await loadPlugin();
+  await load.stub.handler(failedTool('u1', 'bash | failed | ls: cannot access x'));
+  // 必须等一拍：handleToolExecution 里 `await readCheckpointState()` 让出事件循环，
+  // 紧跟着 did-turn-end 会先跑完并用旧状态覆盖（实测竞态）。
+  await new Promise((r) => setTimeout(r, 60));
+  // 状态在**轮末**统一落盘（钩子里不写盘，避免几十次工具调用就写几十次）——
+  // 所以断言前必须真的结束一轮，否则读到的是上一轮的旧文件。
+  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-failure' } });
+  await new Promise((r) => setTimeout(r, 30));
+  const state = JSON.parse(load.dataDir.get('checkpoint.json') || '{"sessions":{}}');
+  const session = state.sessions['s-failure'];
+  assert.ok(session, 'the failure must be recorded against the session');
+  assert.equal(session.failures.length, 1);
+  assert.ok(Number(session.searchDue) > 0, 'searchDue must be raised');
+  assert.equal(session.agentSearched, false);
+});
+
+test('the compose hook actually emits blocks when a failure is pending', async () => {
+  const load = await loadPlugin();
+  await load.stub.handler(failedTool('u2', 'bash | failed | ECONNRESET'));
+  await new Promise((r) => setTimeout(r, 60));
+  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-failure' } });
+  await new Promise((r) => setTimeout(r, 30));
+  await load.stub.handler({
+    type: 'event',
+    name: 'will-compose-context',
+    hookId: 'h1',
+    data: { sessionId: 's-failure', text: '' },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const verdict = load.sent.filter((m) => m.type === 'event-verdict' && m.hookId === 'h1').pop();
+  assert.ok(verdict, 'the hook must answer the host');
+  assert.equal(verdict.action, 'context', 'a pending failure must answer with context, not a bare allow');
+  assert.ok(Array.isArray(verdict.blocks) && verdict.blocks.length > 0,
+    'a pending failure must produce blocks — counting alone is not delivery');
+  assert.ok(verdict.blocks.some((b) => String(b.text).includes('misakanet_search')),
+    'the injected block must tell the agent to search');
+});
+
+test('a skipped injection leaves an observable reason, and health is exposed to callers', async () => {
+  const load = await loadPlugin();
+  // No failure recorded => the hook runs but has nothing worth injecting.
+  await load.stub.handler({
+    type: 'event',
+    name: 'will-compose-context',
+    hookId: 'h2',
+    data: { sessionId: 's-health', turns: 1 },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const verdict = load.sent.filter((m) => m.type === 'event-verdict' && m.hookId === 'h2').pop();
+  assert.equal(verdict.action, 'allow');
+  assert.equal(verdict.blocks, undefined, 'nothing to inject must not fabricate blocks');
+  // 跳过必须留下原因，而不是静默 —— 这正是社区版踩过的坑（MisakaNet#6177）。
+  // 钩子里只改内存（不写盘，避免每次装配都 fs 往返）⇒ 断言前结束一轮让它落盘。
+  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-health' } });
+  await new Promise((r) => setTimeout(r, 60));
+  const state = JSON.parse(load.dataDir.get('checkpoint.json') || '{"sessions":{}}');
+  const s = state.sessions['s-health'] || {};
+  assert.ok(Number(s.injectAttempts) >= 1, 'the attempt must be counted even when skipped');
+  assert.ok(s.lastSkipReason, 'a skipped injection must record why');
+
+  // The health counter is exposed on a read tool so the caller can notice a dead failure mode.
+  const res = await callTool(load, 'misakanet_search', { query: 'anything' });
+  // 工具回包是 `tool-result.result` 直接带 shaped 对象（不是 MCP 的 content 包裹）。
+  const doc = res.result && res.result.content
+    ? JSON.parse(res.result.content[0].text)
+    : (res.result || {});
+  assert.ok(doc.hook_health, 'search must expose hook_health: ' + JSON.stringify(doc).slice(0, 200));
+  assert.equal(typeof doc.hook_health.attempts, 'number');
+  assert.ok(doc.hook_health.attempts >= 1, 'the hook attempt must be counted');
 });

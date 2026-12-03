@@ -21,7 +21,7 @@ const FETCH_TIMEOUT_MS = 45000;
 // 它按不可逆外发处理，不确定态只能提示先核对远端状态。
 const READ_TIMEOUT_MS = 20000;
 const READ_RETRY_BACKOFF_MS = 400;
-const PLUGIN_VERSION = '1.6.4';
+const PLUGIN_VERSION = '1.7.0';
 
 /* 客户端标识：每台机器一个稳定 id。
  * 端点会把 X-MisakaNet-Client salt-hash 进 search_signals.client_hint，而 client_hint 是
@@ -144,6 +144,49 @@ const TOOLS = {
 };
 
 /* ---------- 通用工具 ---------- */
+
+/** 钩子健康度：让**调用方**也能看见「插件尝试过注入但失败了」（MisakaNet#6177 建议 2）。 */
+
+/* ---------- 设置层的**最小桩**（官方包原来没有 settings 系统，2026-12-03） ----------
+ * 社区版有 settings.html/settings.js 与 settingsCache；官方包没有。
+ * failure 模式只需要两个布尔开关（是否注入、是否用本地经验库），这里给默认值，
+ * 保证移植过来的代码路径能跑；真要暴露设置项，另开一次改动加 UI。
+ */
+const settingsCache = { injectHook: true, localMemory: true };
+
+/* ---------- 本地经验库层的**最小桩**（官方包尚未移植，2026-12-03） ----------
+ * failure 模式只依赖「记失败 + 注入提醒」，不依赖这份私有经验库。
+ * 这里给空实现，保证移植过来的代码路径安全；经验库本体（closed-loop 检测、
+ * 私有经验注入）建议单独一次改动再补，别和 failure 模式混在一个 PR 里。
+ */
+function pickMemoryEntries() { return []; }
+function formatMemoryEntry() { return ''; }
+function detectClosedLoop() { return null; }
+function noteSessionScope() {}
+function feedMemoryUse() {}
+function feedMemoryResult() {}
+function rememberCallSession() {}
+function rememberToolUse() {}
+function flushPendingDraft() { return Promise.resolve(); }
+function absolutePaths() { return []; }
+function commandTextFrom(payload) {
+  const input = payload && (payload.input || payload.tool_input || payload.toolInput);
+  if (input && typeof input === 'object') return String(input.command || input.cmd || '');
+  return '';
+}
+
+function hookHealth() {
+  const state = checkpointStateCache;
+  if (!state || !state.sessions) return null;
+  let attempts = 0, failures = 0, lastReason = null;
+  for (const s of Object.values(state.sessions)) {
+    if (!s || typeof s !== 'object') continue;
+    attempts += Number(s.injectAttempts) || 0;
+    failures += Number(s.injectFailures) || 0;
+    if (s.lastSkipReason) lastReason = s.lastSkipReason;
+  }
+  return { attempts, failures, lastSkipReason: lastReason };
+}
 
 function sendResult(callId, ok, payload) {
   const message = { type: 'tool-result', callId };
@@ -839,6 +882,28 @@ function shapeInbox(payload) {
  * Cindy 的 activity topic 只给 thinking / approval / user-input 的边界，不含工具输入与报错文本，
  * 所以没有等价事件源——这里不做假的，宁可没有。
  */
+
+/* ---------- 移植 failure 模式所需的最小依赖（官方包原来没有这几个） ---------- */
+const MEMORY_INJECT_MAX = 2000;
+
+/** 脱敏：把绝对路径/用户名/常见令牌换成占位符（注入的是失败文本，必须先去敏）。 */
+function redact(text) {
+  let out = String(text == null ? '' : text);
+  out = out.replace(/[A-Za-z]:\Users\[^\\s]+/g, '<HOME>');
+  out = out.replace(/\/home\/[a-z_][a-z0-9_]*/g, '<HOME>');
+  out = out.replace(/\/mnt\/[A-Za-z]\/Users\/[^\/\s]+/g, '<HOME>');
+  out = out.replace(/ghp_[A-Za-z0-9]+/g, '[redacted]');
+  out = out.replace(/github_pat_[A-Za-z0-9_]+/g, '[redacted]');
+  out = out.replace(/sk-[A-Za-z0-9]{16,}/g, '[redacted]');
+  return out;
+}
+
+/** 包成注入块：带统一的起始标记，方便在上下文里认出来。 */
+function wrapInjectedContext(text, max) {
+  const body = String(text || '').slice(0, Number(max) || MEMORY_INJECT_MAX);
+  return body;
+}
+
 const CHECKPOINT_STATE_FILE = 'checkpoint.json';
 const CHECKPOINT_AT = 20;
 const CHECKPOINT_EVERY = 10;
@@ -958,7 +1023,10 @@ async function handleToolCall(msg) {
         return await fail(callId, 'MISSING_QUERY', 'misakanet_search 需要 query：把报错原文或关键词（脱敏后）传进来。');
       }
       const payload = await callReadTool(TOOLS.misakanet_search, pickArgs(args, SEARCH_ARGS), callId);
-      return await sendResult(callId, true, shapeSearch(payload, args));
+      const shaped = shapeSearch(payload, args);
+      const hh = hookHealth();
+      if (hh) shaped.hook_health = hh;      // MisakaNet#6177：让调用方看见注入是否健康
+      return await sendResult(callId, true, shaped);
     }
 
     if (tool === TOOLS.misakanet_get_lesson) {
@@ -1094,6 +1162,396 @@ async function handleToolCall(msg) {
   }
 }
 
+// ---- 移植自 MisakaNet .cindy-plugin/main.js:2447-2470 ----
+function looksLikeFailure(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  if (payload.isError === true || payload.is_error === true) return true;
+  if (payload.ok === false || payload.success === false) return true;
+  if (payload.status === 'error' || payload.status === 'failed') return true;
+  const error = payload.error;
+  if (error && typeof error === 'object') return true;
+  if (typeof error === 'string' && error.trim().length > 0) return true;
+  // 非零退出码也是失败：命令跑完但返回码非 0（编译错、测试红、脚本 exit 3）——这类是真正的
+  // 「重试之前先查」场景，不能只看显式的 error 字段。
+  for (const key of ['exit_code', 'exitCode', 'returncode', 'returnCode', 'code', 'statusCode']) {
+    const value = payload[key];
+    if (typeof value === 'number' && value !== 0) return true;
+  }
+  // 有的引擎把失败记成字符串状态。
+  const status = payload.status;
+  if (typeof status === 'string' && /fail|error|denied|reject/i.test(status)) return true;
+  // 宿主的 tool_result 只有 summary：失败与否得从总结文本里认（"exit code 7"、"failed"…）。
+  const summary = asString(payload.summary).trim();
+  if (summary && /exit code\s*[1-9]\d*|\bfailed\b|\berror\b|\bdenied\b|\brejected\b|非零|失败/i.test(summary)) {
+    return true;
+  }
+  return false;
+}
+
+// ---- 移植自 MisakaNet .cindy-plugin/main.js:1541-1547 ----
+function rememberFailure(session, tool, text) {
+  const fragment = clipFragment(redact(text).split(/\s+/).join(' '), 120);
+  if (!fragment) return;
+  session.failures = session.failures || [];
+  session.failures.push({ tool: String(tool || '?'), text: fragment, at: Date.now() });
+  if (session.failures.length > 3) session.failures = session.failures.slice(-3);
+}
+
+// ---- 移植自 MisakaNet .cindy-plugin/main.js:2401-2424 ----
+function pairWithToolUse(session, payload) {
+  const result = { name: '', text: '' };
+  if (!payload || typeof payload !== 'object') return result;
+  const ids = Array.isArray(payload.toolUseIds)
+    ? payload.toolUseIds
+    : (payload.toolUseId ? [payload.toolUseId] : []);
+  const uses = session.toolUses || {};
+  for (const raw of ids) {
+    const id = asString(raw);
+    const use = id ? uses[id] : null;
+    if (!use) continue;
+    result.name = use.name || result.name;
+    const summary = asString(payload.summary).trim();
+    // 顺序很重要：整段失败文本会被 rememberFailure 截到 120 字，**summary 必须排在前面**——
+    // 它是宿主替我们总结的「哪儿错了」；命令行片段放后面，超长就让它先被截掉。
+    const parts = [];
+    if (use.name) parts.push(use.name);
+    if (summary) parts.push(summary);
+    if (use.excerpt) parts.push(clipFragment(use.excerpt, 70));
+    result.text = parts.join(' | ');
+    break;
+  }
+  return result;
+}
+
+// ---- 移植自 MisakaNet .cindy-plugin/main.js:2472-2480 ----
+function toolNameFrom(payload) {
+  if (!payload || typeof payload !== 'object') return '';
+  for (const key of ['toolName', 'tool_name', 'name', 'tool']) {
+    if (typeof payload[key] === 'string' && payload[key].trim()) return payload[key].trim();
+  }
+  const input = payload.input || payload.tool_input || payload.toolInput;
+  if (input && typeof input === 'object' && typeof input.name === 'string') return input.name;
+  return '';
+}
+
+// ---- 移植自 MisakaNet .cindy-plugin/main.js:2427-2445 ----
+function failureTextFrom(payload) {
+  if (typeof payload === 'string') return payload.trim();
+  if (!payload || typeof payload !== 'object') return '';
+  // 宿主的 tool_result 载荷实测只有 {summary, toolUseIds} —— 失败与否、以及失败的那段文本，
+  // 都在 summary 里。summary 优先：它是宿主已经替我们总结过的那一段。
+  const errorKeys = ['summary', 'error', 'output', 'stderr', 'stdout', 'message', 'result', 'text', 'content'];
+  const commandKeys = ['command', 'cmd', 'tool_input', 'toolInput', 'input'];
+  for (const key of [...errorKeys, ...commandKeys]) {
+    const value = payload[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (value && typeof value === 'object') {
+      for (const inner of [...errorKeys, ...commandKeys]) {
+        const candidate = value[inner];
+        if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+      }
+    }
+  }
+  return '';
+}
+
+// ---- 移植自 MisakaNet .cindy-plugin/main.js:378-385 ----
+function clipFragment(text, limit) {
+  const chars = Array.from(String(text == null ? '' : text));
+  if (chars.length <= limit) return chars.join('');
+  let cut = chars.slice(0, limit).join('');
+  const open = cut.lastIndexOf('<');
+  if (open !== -1 && cut.indexOf('>', open) === -1) cut = cut.slice(0, open);
+  return cut;
+}
+
+// ---- 移植自 MisakaNet .cindy-plugin/main.js:1820-1826 ----
+function tokenOverlap(left, right) {
+  const a = significantTokens(left);
+  const b = significantTokens(right);
+  let count = 0;
+  for (const token of a) if (b.has(token)) count += 1;
+  return count;
+}
+
+// ---- 移植自 MisakaNet .cindy-plugin/main.js:2302-2368 ----
+async function handleToolExecution(msg) {
+  const data = (msg && msg.data) || {};
+  const sessionId = asString(data.sessionId);
+  if (!sessionId) return;
+  const state = await readCheckpointState();
+  const session = state.sessions[sessionId] || (state.sessions[sessionId] = { turns: 0, announced: false });
+  session.failures = session.failures || [];
+
+  const eventType = asString(data.eventType);
+  const payload = data.payload;
+  // 自观测：宿主到底送来什么形状、我们认没认出来。状态文件在自己的私有目录里，
+  // 读它就能回答「为什么没记下失败」，不必猜。
+  session.toolEvents = (Number(session.toolEvents) || 0) + 1;
+  session.lastToolEvent = {
+    type: eventType,
+    truncated: data.truncated === true,
+    payload: clipFragment(JSON.stringify(payload == null ? null : payload), 300),
+  };
+  if (eventType === 'tool_use') {
+    // 看到自己被调用过 search，就记住「这一段已经查过」。
+    const name = toolNameFrom(payload);
+    if (name === 'misakanet_search') {
+      // agent 自己查过 → 轮末不再提醒，也不必再代查（插件本来也代查不了，见下）。
+      session.agentSearched = true;
+      session.searchDue = 0;
+    }
+    // 记住这次调用（工具名 + 输入），好让随后的 tool_result 能配上它——真机的 tool_result
+    // 里既没有工具名也没有退出码，只有 summary；不配上就只有 "exit code 7" 这种没法查的碎片。
+    rememberToolUse(session, payload);
+    // A 层：把这次调用记进滑窗（写操作 / 校验 / 只读，后面用来判「修好了没有」）。
+    feedMemoryUse(session, payload);
+    noteSessionScope(session, '', absolutePaths(commandTextFrom(payload)));
+    // **按 callId 记住这次调用属于哪个会话**：宿主的工具调用消息里没有 sessionId，
+    // 归属只能从这条事件流反查（多会话并发时，靠「最近一次调用」会串到别人头上）。
+    const useId = asString((payload && (payload.toolUseId || payload.tool_use_id || payload.id)) || '');
+    rememberCallSession(useId, sessionId);
+    // 归属刚确定：把等着落盘的沉淀草稿写进去。
+    if (useId && pendingDrafts.has(useId)) {
+      void flushPendingDraft(useId, sessionId).catch(() => {});
+    }
+    // 这里**不写盘**：一轮里几十次工具调用就是几十次写状态文件（而且读者可能读到写了一半的）。
+    // 状态在轮末统一落盘（handleTurnEnd 里那一次），期间内存里的对象就是最新的。
+    return;
+  }
+
+  const text = failureTextFrom(payload);
+  const failed = eventType === 'error'
+    || ((eventType === 'tool_result' || eventType === 'tool_result_full') && looksLikeFailure(payload));
+  if (failed && text) {
+    const paired = pairWithToolUse(session, payload);
+    rememberFailure(
+      session,
+      paired.name || toolNameFrom(payload) || 'tool',
+      paired.text || text,
+    );
+    // 把「还有一次失败没人查过」记在会话上：下一轮装配上下文时提醒 agent 自己查。
+    session.searchDue = session.failures.length;
+    session.agentSearched = false;
+    // 又失败了一次 → 重新武装提醒（提醒仍然只给一次）。
+    session.nudgeInjected = false;
+    feedMemoryResult(session, payload, true, paired.text || text);
+  } else if (eventType === 'tool_result' || eventType === 'tool_result_full') {
+    feedMemoryResult(session, payload, false);
+  }
+  // 闭环检测：FAIL → 写 → 校验通过 成立就落一条本地经验（只有这时才写盘）。
+  await maybeRecordClosedLoop(session, sessionId);
+}
+
+// ---- 移植自 MisakaNet .cindy-plugin/main.js:2195-2204 ----
+async function maybeRecordClosedLoop(session, sessionId) {
+  if (settingsCache.localMemory === false) return;
+  const loop = detectClosedLoop(session);
+  if (!loop) return;
+  // 记一次就够：把这条链从窗口里去掉，避免同一个闭环被记很多遍。
+  const window = memoryWindow(session);
+  const index = window.indexOf(loop.verify);
+  if (index !== -1) window.splice(0, index + 1);
+  await recordMemoryEntry(session, loop, sessionId);
+}
+
+// ---- 移植自 MisakaNet .cindy-plugin/main.js:1899-1920 ----
+function feedMemoryResult(session, payload, failed, failText) {
+  const ids = payload && Array.isArray(payload.toolUseIds)
+    ? payload.toolUseIds
+    : (payload && payload.toolUseId ? [payload.toolUseId] : []);
+  const window = memoryWindow(session);
+  let failedCmd = '';
+  for (const raw of ids) {
+    const id = asString(raw);
+    if (!id) continue;
+    for (const item of window) {
+      if (item.id === id) {
+        item.ok = !failed;
+        if (failed && !failedCmd) failedCmd = item.cmd || '';
+      }
+    }
+  }
+  if (!failed) return;
+  const text = clipFragment(redact(failText || failureTextFrom(payload)), 300);
+  if (!text) return;
+  window.push({ k: 'fail', id: '', cmd: failedCmd, files: [], text, ok: false, at: Date.now() });
+  while (window.length > MEMORY_WINDOW) window.shift();
+}
+
+// ---- 移植自 MisakaNet .cindy-plugin/main.js:2271-2286 ----
+function buildMemoryBlock(session, userText) {
+  if (settingsCache.localMemory === false) return '';
+  const entries = pickMemoryEntries(session, userText);
+  if (!entries.length) return '';
+  const lines = ['[MisakaNet] 你自己上次的排障经验（本机私有，不上传；只给对得上的）：'];
+  let total = 0;
+  for (const entry of entries) {
+    const line = formatMemoryEntry(entry);
+    if (!line) continue;
+    if (total + line.length > MEMORY_INJECT_MAX) break;
+    lines.push(line);
+    total += line.length;
+  }
+  if (lines.length === 1) return '';
+  return lines.join('\n');
+}
+
+// ---- 移植自 MisakaNet .cindy-plugin/main.js:1506-1516 ----
+function checkpointDue(session) {
+  const turn = Number(session && session.turns) || 0;
+  if (turn < CHECKPOINT_AT) return { due: false, turn };
+  const last = Number(session.lastPromptedTurn) || 0;
+  // 第一次到点之后，每次都要满 CHECKPOINT_EVERY 轮；不靠取模，因为重提醒要能自愈。
+  const gap = last ? CHECKPOINT_EVERY : CHECKPOINT_AT;
+  if (turn - last < gap) return { due: false, turn };
+  // 刚提醒过又没推进（例如宿主重放了同一轮）就不要重复注入。
+  if (turn === last) return { due: false, turn };
+  return { due: true, turn };
+}
+
+// ---- 移植自 MisakaNet .cindy-plugin/main.js:2495-2593 ----
+function handleComposeContext(msg) {
+  const hookId = msg && msg.hookId;
+  const answer = (action, blocks, skipReason) => {
+    // ★ 可观测性（2026-12-03，对应 MisakaNet#6177）：注入失败与「还没到时候」在状态上等价，
+    //   是社区版实测踩过的坑（searchDue=3 / agentSearched=false / nudgeInjected=false 三条
+    //   全满足，但提醒从未进上下文，且没有任何信号）。这里每次都记账，让「尝试过但失败」可见。
+    const data0 = (msg && msg.data) || {};
+    const sid0 = asString(data0.sessionId);
+    if (sid0) {
+      // 钩子可能比任何事件都先到（宿主的装配早于 tool-execution）⇒ 这里懒初始化。
+      if (!checkpointStateCache) checkpointStateCache = { sessions: {} };
+      let s = checkpointStateCache.sessions && checkpointStateCache.sessions[sid0];
+      // 没有 session 也要记：否则「钩子被调用过但压根没 session」这种失败形态一条痕迹都不留
+      // —— 那正是我们要消除的静默（MisakaNet#6177）。
+      if (!s && checkpointStateCache.sessions) {
+        s = { turns: 0, announced: true };
+        checkpointStateCache.sessions[sid0] = s;
+      }
+      if (s) {
+        s.injectAttempts = (Number(s.injectAttempts) || 0) + 1;
+        s.lastInjectAt = Date.now();
+        if (skipReason) {
+          s.lastSkipReason = skipReason;
+          if (skipReason !== 'nothing-worth-injecting') {
+            s.injectFailures = (Number(s.injectFailures) || 0) + 1;
+          }
+        } else {
+          s.lastSkipReason = null;
+          s.lastInjectBlocks = Array.isArray(blocks) ? blocks.length : 0;
+        }
+      }
+    }
+    if (!hookId) return;
+    const payload = { type: 'event-verdict', hookId, action };
+    // 宿主要的是 **blocks**（{id, text} 数组）：只发一个 `context` 字符串，宿主会把它判成
+    // invalid-verdict，资料根本不会进上下文——这个形状错一次，整条 failure 模式就是死的。
+    if (Array.isArray(blocks) && blocks.length) payload.blocks = blocks;
+    void Promise.resolve(cindy.send(payload)).catch(() => {});
+  };
+  try {
+    const data = (msg && msg.data) || {};
+    const sessionId = asString(data.sessionId);
+    if (!sessionId || !checkpointStateCache) {
+      answer('allow', null, 'no-session-cache');
+      return;
+    }
+    if (settingsCache.injectHook === false) {
+      // 用户关掉了注入：一次额外请求都不发，直接放行。
+      answer('allow', null, 'inject-disabled');
+      return;
+    }
+    const session = checkpointStateCache.sessions && checkpointStateCache.sessions[sessionId];
+    if (!session) {
+      answer('allow', null, 'no-session');
+      return;
+    }
+    const failures = session.failures || [];
+    const searchDue = Number(session.searchDue || 0) > 0;
+    const agentSearched = session.agentSearched === true;
+    const offer = session.offer || null;
+    const offerText = offer && !offer.injected ? asString(offer.text).trim() : '';
+    // **提醒只给一次**：原来只要 agent 没去查过，这条提醒会**一轮一轮重复出现**，
+    // 直到 agent 自己检索过为止——那不是提醒，是噪音（用户反馈：不需要反复出现提示）。
+    // 现在：一次失败提醒一次；**又发生了新的失败**才再提醒。
+    const wantReminder = failures.length > 0 && searchDue && !agentSearched
+      && session.nudgeInjected !== true && session.nudgeInjected !== 'injected';
+    const wantOffer = Boolean(offerText);
+    // 轮次 checkpoint：到点提醒 agent 做一次会话沉淀。受众对——注入的是 agent 上下文，不是 UI。
+    // 只读 session.turns 与 lastPromptedTurn（两个都在轮末落过盘），这里不写盘、不联网。
+    const checkpoint = checkpointDue(session);
+    const wantCheckpoint = checkpoint.due && session.checkpointPending !== checkpoint.turn;
+    const memoryText = buildMemoryBlock(session, asString(data.text));
+    if (!wantReminder && !wantOffer && !wantCheckpoint && !memoryText) {
+      answer('allow', null, 'nothing-worth-injecting');
+      return;
+    }
+    if (wantOffer) {
+      // 只读地标记一次。**钩子里不写盘**（宿主给 2 秒，连续 3 次超时会熔断钩子能力）；
+      // 这个标记在内存里，下一次轮末写状态时一起落盘。
+      offer.injected = true;
+    }
+    if (wantReminder) {
+      // 这条失败已经提醒过一次了（新的失败会重新武装它）。同样只改内存，轮末再落盘。
+      session.nudgeInjected = 'injected';   // 三态：none(未尝试) / injected / attempted_failed
+    }
+    if (wantCheckpoint) {
+      // 同上：只改内存。轮末那次 writeCheckpointState 会把水位线带下去。
+      session.lastPromptedTurn = checkpoint.turn;
+      session.checkpointPending = checkpoint.turn;
+    }
+    const blocks = [];
+    const lines = [];
+    const checkpointLines = [];
+    if (wantCheckpoint) {
+      checkpointLines.push('[MisakaNet 检查点] 这个会话已经走得够长了（第 ' + checkpoint.turn + ' 轮）。');
+      checkpointLines.push('现在顺手做一次会话沉淀，但**不要打断用户当前的任务**：');
+      checkpointLines.push('  1) 挑出本会话里真正值得复用的「失败→根因→修复→验证」；门槛是能泛化、有可跑判据；');
+      checkpointLines.push('  2) 先搜一次确认语料里没有重复（有就引用它的 id，别另写一篇）；');
+      checkpointLines.push('  3) 确实值得就告诉用户「我这轮有一条值得沉淀的经验，要不要发出去」，');
+      checkpointLines.push('     **用户明确同意后**再提交；不值就不提。');
+    }
+    if (wantReminder) {
+      lines.push('[MisakaNet] 上一轮有工具调用失败。在**动手或重试之前**先查一次已有教训（盲目重试就是重复犯错）：');
+      lines.push('  misakanet_search(query=' + JSON.stringify(failures[failures.length - 1].text) +
+        ')  # 查不到就用 misakanet_submit_intake 提一条，别先猜。');
+    }
+    if (wantOffer) {
+      lines.push('  刚才那次失败**语料里没有命中**——这类失败通常值得沉淀成一条教训。');
+      lines.push('  **要不要沉淀由你来问用户**：把下面这段原文整理成一句问题描述给用户看，');
+      lines.push('  **用户明确同意之后**再调用 misakanet_submit_intake。不要替用户预置确认标记。');
+      lines.push('  失败原文（已脱敏）：' + offerText);
+    }
+    const hit = session.hit || null;
+    if (hit && hit.id) {
+      lines.push('  上一轮已经查到：`' + hit.id + '`' + (hit.title ? '（' + hit.title + '）' : '') +
+        ' → 取全文 misakanet_get_lesson(id=' + JSON.stringify(hit.id) + ')。');
+    }
+    if (lines.length) blocks.push({ id: 'misakanet-failure-nudge', text: wrapInjectedContext(lines.join('\n')) });
+    if (checkpointLines.length) {
+      blocks.push({ id: 'misakanet-turn-checkpoint', text: wrapInjectedContext(checkpointLines.join('\n')) });
+    }
+    // A 层：你自己上次的排障经验（本地私有，不上传）。
+    if (memoryText) blocks.push({ id: 'misakanet-local-memory', text: wrapInjectedContext(memoryText, MEMORY_INJECT_MAX + 800) });
+    answer('context', blocks);
+  } catch (error) {
+    // 任何异常都不能变成「不回裁决」——那就是一次熔断计数。
+    // 但也不能像社区版那样静默：把原因记下来（MisakaNet#6177）。
+    try {
+      const datax = (msg && msg.data) || {};
+      const sx = checkpointStateCache && checkpointStateCache.sessions
+        && checkpointStateCache.sessions[asString(datax.sessionId)];
+      if (sx) {
+        sx.injectFailures = (Number(sx.injectFailures) || 0) + 1;
+        sx.lastSkipReason = 'hook-threw:' + String((error && error.message) || error).slice(0, 120);
+      }
+    } catch (_) { /* 记账本身不能再抛 */ }
+    answer('allow');
+  }
+}
+
+
 cindy.onHostMessage(function (msg) {
   if (!msg) return;
   if (msg.type === 'tool-call') {
@@ -1110,5 +1568,14 @@ cindy.onHostMessage(function (msg) {
   // 旁听轮次：第 1 轮公告、第 20 轮起每 10 轮提醒沉淀（对应仓库的 checkpoint 钩子）。
   if (msg.type === 'event' && msg.name === 'did-turn-end') {
     handleTurnEnd(msg);
+  }
+  // failure 模式：工具失败后记一笔，下一轮装配上下文时注入「重试前先查」。
+  if (msg.type === 'event' && msg.name === 'tool-execution') {
+    void handleToolExecution(msg).catch(() => {});
+    return;
+  }
+  if (msg.type === 'event' && msg.name === 'will-compose-context') {
+    handleComposeContext(msg);
+    return;
   }
 });
