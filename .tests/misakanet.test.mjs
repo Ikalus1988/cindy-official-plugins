@@ -41,7 +41,7 @@ const MANIFEST = JSON.parse(readFileSync(join(PACKAGE, 'ghost.json'), 'utf8'));
  */
 let loads = 0;
 
-async function loadPlugin({ respond, fetchResult } = {}) {
+async function loadPlugin({ respond, fetchResult, kv } = {}) {
   const sent = [];
   const requests = [];
   const dataDir = new Map();
@@ -95,6 +95,14 @@ async function loadPlugin({ respond, fetchResult } = {}) {
     Date,
     Promise,
     Buffer,
+    // 设置页同源的 `/kv`：注入一个只有 `/kv` 的 fetch，让测试能覆盖插件设置（如开关关掉）；
+    // 宿主真实环境里也只有 `/kv` 走全局 fetch，其余 HTTP 全走 cindy.fetch。
+    fetch: async (url) => {
+      if (String(url) === '/kv') {
+        return { ok: true, status: 200, json: async () => (kv || {}) };
+      }
+      throw new Error('unexpected global fetch: ' + String(url));
+    },
     // Resolved at call time, not captured: one case replaces `globalThis.setTimeout` to observe
     // the bounded wait the confirmation card schedules, and the sandbox must see that replacement.
     setTimeout: (...args) => globalThis.setTimeout(...args),
@@ -387,7 +395,7 @@ test('search: a zero hit without a domain is still a plain miss', async () => {
   assert.match(answer.result.note, /加 domain/);
 });
 
-test('the package declares exactly five tools, and answers nothing else', async () => {
+test('the package declares exactly six tools, and answers nothing else', async () => {
   // The host only dispatches a tool the manifest declares, so the plugin's handler ignores
   // anything else **on purpose**: answering a tool it does not own would be answering on
   // behalf of somebody else's manifest. The declaration is what the host reads.
@@ -402,6 +410,7 @@ test('the package declares exactly five tools, and answers nothing else', async 
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(load.sent.length, 0, 'a tool this package does not declare gets no answer');
   assert.deepEqual(MANIFEST.tools.map((tool) => tool.name).sort(), [
+    'misakanet_drafts',
     'misakanet_get_lesson',
     'misakanet_me_inbox',
     'misakanet_preflight',
@@ -457,7 +466,7 @@ test('me_inbox: two references at once is refused, and nothing is sent', async (
   assert.equal(load.requests.length, 0, 'an ambiguous lookup must not reach the endpoint');
 });
 
-test('the manifest declares turn + tool-execution subscriptions, the compose hook, resident launch and notice', async () => {
+test('the manifest declares turn + tool-execution subscriptions, the model-request hook, resident launch and notice', async () => {
   // The fields are the plugin's whole reason for being resident: without the turn counter the
   // checkpoint reminder never runs; without `tool-execution` + the `will-compose-context` hook
   // the failure mode cannot exist (2026-12-03: the official channel was missing it, while the
@@ -465,7 +474,8 @@ test('the manifest declares turn + tool-execution subscriptions, the compose hoo
   // behaviour, the same reason the marketplace brief had to be corrected once).
   assert.deepEqual(MANIFEST.subscribe, {
     topics: ['turn', 'tool-execution'],
-    hooks: ['will-compose-context'],
+    hooks: ['will-model-request'],
+    defaultOn: true,
   });
   assert.equal(MANIFEST.launch, 'resident');
   assert.equal(MANIFEST.notify, true);
@@ -1063,7 +1073,7 @@ test('the tracked session list stays bounded', async () => {
 
 const failedTool = (toolUseId, text) => ({
   type: 'event',
-  name: 'tool-execution',
+  name: 'did-tool-execution',
   data: {
     sessionId: 's-failure',
     eventType: 'tool_result',
@@ -1111,6 +1121,81 @@ test('the compose hook actually emits blocks when a failure is pending', async (
     'the injected block must tell the agent to search');
 });
 
+test('the failure observer ignores a topic-named tool-execution event (anti-false-green)', async () => {
+  // 宿主对 `tool-execution` 主题发的实际事件名是 `did-tool-execution`；topic 名本身不会作为事件到达。
+  // 这条锁住“把监听写回 topic 名”的回归：那种写法若测试也发 topic 名就会假绿，真机却一次不触发。
+  const load = await loadPlugin();
+  await load.stub.handler({
+    type: 'event', name: 'tool-execution',
+    data: { sessionId: 's-topic', eventType: 'tool_result', payload: { toolUseId: 't1', summary: 'bash failed ECONNRESET', exit_code: 2 } },
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-topic' } });
+  await new Promise((r) => setTimeout(r, 30));
+  const state = JSON.parse(load.dataDir.get('checkpoint.json') || '{"sessions":{}}');
+  const s = state.sessions['s-topic'] || {};
+  assert.equal((s.failures || []).length, 0, 'a topic-named event must not be recorded as a failure');
+  assert.ok(!(Number(s.searchDue) > 0), 'a topic-named event must not arm the reminder');
+});
+
+test('a pending failure is injected through will-model-request, and the attempt is observable', async () => {
+  const load = await loadPlugin();
+  await load.stub.handler(failedTool('u3', 'bash | failed | ECONNRESET'));
+  await new Promise((r) => setTimeout(r, 60));
+  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-failure' } });
+  await new Promise((r) => setTimeout(r, 30));
+  await load.stub.handler({
+    type: 'event', name: 'will-model-request', hookId: 'hm1',
+    data: { sessionId: 's-failure', phase: 'payload', request: { messages: [{ role: 'user', content: 'hi' }] } },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const verdict = load.sent.filter((m) => m.type === 'event-verdict' && m.hookId === 'hm1').pop();
+  assert.ok(verdict, 'the model-request hook must answer the host');
+  assert.equal(verdict.action, 'transform', 'a pending failure must transform the model request');
+  assert.ok(JSON.stringify(verdict.request).includes('misakanet_search'), 'the injected request must tell the agent to search');
+  const injected = JSON.stringify(verdict.request);
+  assert.ok(injected.includes('用户明确确认'), 'the failure nudge must tell the agent to get user confirmation before submitting, not to auto-submit');
+  assert.ok(!injected.includes('别先猜'), 'the old auto-submit phrasing must be gone');
+  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-failure' } });
+  await new Promise((r) => setTimeout(r, 30));
+  const state = JSON.parse(load.dataDir.get('checkpoint.json') || '{"sessions":{}}');
+  const s = state.sessions['s-failure'];
+  assert.equal(s.nudgeInjected, 'injected');
+  assert.ok(Number(s.injectSuccesses) >= 1, 'a transform through will-model-request must be counted as a success');
+  assert.ok(Number(s.injectAttempts) >= 1, 'the injection attempt must be counted');
+});
+
+test('an unsupported request shape does not consume the failure reminder (it stays armed for the next request)', async () => {
+  const load = await loadPlugin();
+  await load.stub.handler(failedTool('u4', 'bash | failed | ECONNRESET'));
+  await new Promise((r) => setTimeout(r, 60));
+  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-failure' } });
+  await new Promise((r) => setTimeout(r, 30));
+  // 无法识别的请求形状：只能 allow，不能把提醒标成“已注入”。
+  await load.stub.handler({
+    type: 'event', name: 'will-model-request', hookId: 'hm2',
+    data: { sessionId: 's-failure', phase: 'payload', request: { foo: 'bar' } },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const v1 = load.sent.filter((m) => m.type === 'event-verdict' && m.hookId === 'hm2').pop();
+  assert.equal(v1.action, 'allow');
+  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-failure' } });
+  await new Promise((r) => setTimeout(r, 30));
+  let state = JSON.parse(load.dataDir.get('checkpoint.json') || '{"sessions":{}}');
+  let s = state.sessions['s-failure'];
+  assert.notEqual(s.nudgeInjected, 'injected', 'an unsupported request must not consume the reminder');
+  assert.ok(Number(s.injectFailures) >= 1, 'the failed attempt must be counted');
+  assert.equal(s.lastSkipReason, 'unsupported-request');
+  // 下一次兼容请求仍能补发这条提醒。
+  await load.stub.handler({
+    type: 'event', name: 'will-model-request', hookId: 'hm3',
+    data: { sessionId: 's-failure', phase: 'payload', request: { messages: [{ role: 'user', content: 'hi' }] } },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const v2 = load.sent.filter((m) => m.type === 'event-verdict' && m.hookId === 'hm3').pop();
+  assert.equal(v2.action, 'transform', 'the reminder must still be delivered on the next compatible request');
+});
+
 test('a skipped injection leaves an observable reason, and health is exposed to callers', async () => {
   const load = await loadPlugin();
   // No failure recorded => the hook runs but has nothing worth injecting.
@@ -1142,4 +1227,286 @@ test('a skipped injection leaves an observable reason, and health is exposed to 
   assert.ok(doc.hook_health, 'search must expose hook_health: ' + JSON.stringify(doc).slice(0, 200));
   assert.equal(typeof doc.hook_health.attempts, 'number');
   assert.ok(doc.hook_health.attempts >= 1, 'the hook attempt must be counted');
+});
+
+/* ---------- 1.7.x：无人值守草稿 + submit_intake 本地前置校验 ---------- */
+
+test('drafts: a zero-hit search leaves only structured local draft; list/mark_ready/discard are local', async () => {
+  const load = await loadPlugin({ respond: () => ({ results: [] }) });
+  await callTool(load, 'misakanet_search', { query: 'bash failed ECONNRESET' });
+  const stored = load.dataDir.get('drafts.json') || '';
+  assert.ok(stored, 'a zero-hit unattended search must write drafts.json');
+  assert.ok(!stored.includes('bash failed'), 'the raw query must never be stored');
+  assert.ok(stored.includes('ECONNRESET'), 'structured error identifiers are allowed');
+
+  const listed = await callTool(load, 'misakanet_drafts', { action: 'list' });
+  assert.equal(listed.ok, true);
+  assert.ok(listed.result.items.length >= 1, 'the draft must be listed');
+  const id = listed.result.items[0].id;
+
+  const marked = await callTool(load, 'misakanet_drafts', { action: 'mark_ready', ids: [id] });
+  assert.equal(marked.ok, true);
+  assert.deepEqual(Array.from(marked.result.updated), [id]);
+  assert.equal(load.requests.length, 1, 'mark_ready must not touch the network');
+
+  const afterMark = await callTool(load, 'misakanet_drafts', { action: 'list' });
+  assert.equal(afterMark.result.items.length, 0, 'ready drafts are no longer pending');
+
+  const discarded = await callTool(load, 'misakanet_drafts', { action: 'discard', ids: [id] });
+  assert.deepEqual(Array.from(discarded.result.updated), [id]);
+  assert.equal(load.requests.length, 1, 'discard must not touch the network');
+});
+
+/* ---------- Phase 1「默默地总结」：失败→结构化本地草稿（1.7.3）----------
+ * 反假绿：这些用例断言的是「失败真的产生了一张结构化草稿、且里面没有原文/敏感串」。
+ * 删掉 handleToolExecution 里那条 queueUnattendedDraft(... 'failure' ...) 调用，第一个用例就会红；
+ * 删掉 userInteractive 的赋值，闸门用例会红；删掉 looksLikeNetworkId，主机名丢弃用例会红。
+ */
+
+// 发一次失败事件：可选先发 tool_use（用来确定工具族）、再发失败 tool_result。
+async function fireFailure(load, sessionId, summary, options = {}) {
+  const useId = options.toolUseId || ('u-' + Math.random().toString(36).slice(2));
+  if (options.command) {
+    await load.stub.handler({
+      type: 'event', name: 'did-tool-execution',
+      data: { sessionId, eventType: 'tool_use', payload: { toolUseId: useId, toolName: 'exec_command', input: { command: options.command } } },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  await load.stub.handler({
+    type: 'event', name: 'did-tool-execution',
+    data: { sessionId, eventType: 'tool_result', payload: { toolUseId: useId, summary, exit_code: 1 } },
+  });
+  await new Promise((r) => setTimeout(r, 120));
+}
+
+test('drafts(failure): a tool failure leaves a structured local draft, never the raw error text', async () => {
+  const load = await loadPlugin();
+  await fireFailure(load, 's-fail', 'ModuleNotFoundError: No module named "requests" at /home/alice/proj/job.py', { command: 'uv run pytest -q' });
+  const stored = load.dataDir.get('drafts.json');
+  assert.ok(stored, 'a tool failure must write drafts.json');
+  const doc = JSON.parse(stored);
+  assert.equal(doc.items.length, 1, 'exactly one structured draft');
+  const item = doc.items[0];
+  assert.equal(item.source, 'failure', 'the source is the failure path');
+  assert.equal(item.kind, 'module-missing', 'the error kind is captured');
+  assert.ok(Array.from(item.ids).includes('ModuleNotFoundError'), 'the structured error id is kept');
+  assert.equal(item.tool, 'pytest', 'the tool family is captured from `uv run pytest`');
+  assert.ok(!stored.includes('/home/alice'), 'a user path must never be stored');
+  assert.ok(!stored.includes('No module named'), 'the raw message must never be stored');
+  assert.ok(!stored.includes('job.py'), 'the script name must never be stored');
+  assert.equal(load.requests.length, 0, 'the failure draft path must not touch the network');
+});
+
+test('drafts(failure): the same failure is deduplicated, not multiplied', async () => {
+  const load = await loadPlugin();
+  const summary = 'ModuleNotFoundError: No module named "x"';
+  await fireFailure(load, 's-dup', summary, { command: 'uv run pytest', toolUseId: 'u-dup-1' });
+  await fireFailure(load, 's-dup', summary, { command: 'uv run pytest', toolUseId: 'u-dup-2' });
+  const doc = JSON.parse(load.dataDir.get('drafts.json'));
+  assert.equal(doc.items.length, 1, 'a repeated identical failure must not add a second draft');
+});
+
+test('drafts(failure): at most one draft per tool+kind per hour (rate limit)', async () => {
+  const load = await loadPlugin();
+  // same kind (command-missing via ENOENT), same tool (other), different error ids.
+  await fireFailure(load, 's-rl', 'ENOENT ERR_ALPHA_ONE');
+  await fireFailure(load, 's-rl', 'ENOENT ERR_BETA_TWO');
+  const doc = JSON.parse(load.dataDir.get('drafts.json'));
+  assert.equal(doc.items.length, 1, 'a second same tool+kind failure within the hour must be dropped');
+});
+
+test('drafts(failure): the daily quota (default 20) caps drafts across kinds', async () => {
+  const load = await loadPlugin();
+  const today = Math.floor(Date.now() / 86400000);
+  const seedItems = [];
+  for (let i = 0; i < 20; i += 1) {
+    seedItems.push({
+      id: 'seed' + i, clues: 'seed ' + i, tool: 'pytest', kind: 'network', ids: ['ERR_SEED' + i],
+      sessionId: 'seed', createdAt: Date.now(), status: 'pending', source: 'failure',
+    });
+  }
+  load.dataDir.set('drafts.json', JSON.stringify({ version: 1, updatedAt: Date.now(), day: today, count: 20, items: seedItems }));
+  await fireFailure(load, 's-quota', 'ModuleNotFoundError: No module named "y"');
+  const doc = JSON.parse(load.dataDir.get('drafts.json'));
+  assert.equal(doc.items.length, 20, 'no draft may be added once the daily quota is reached');
+  assert.ok(!doc.items.some((it) => it.kind === 'module-missing'), 'the over-quota failure is not stored');
+});
+
+test('drafts(failure): turning autoDraftFailures off writes nothing and hits no network', async () => {
+  const load = await loadPlugin({ kv: { autoDraftFailures: false } });
+  await new Promise((r) => setTimeout(r, 30)); // let /kv settings load
+  await fireFailure(load, 's-off', 'ModuleNotFoundError: No module named "z"');
+  assert.equal(load.dataDir.get('drafts.json'), undefined, 'with the switch off, no drafts.json is written');
+  assert.equal(load.requests.length, 0, 'no network');
+  const listed = await callTool(load, 'misakanet_drafts', { action: 'list' });
+  assert.equal(listed.result.counts.total, 0);
+});
+
+test('drafts(failure): secrets, emails, internal IPs and user paths never reach the draft', async () => {
+  const load = await loadPlugin();
+  const summary = 'ModuleNotFoundError at C:\\Users\\bob\\proj\\app.py host 192.168.1.50 email bob@corp.example key sk-live-SECRET123';
+  await fireFailure(load, 's-leak', summary);
+  const stored = load.dataDir.get('drafts.json');
+  assert.ok(stored, 'a structured draft is still written');
+  for (const secret of ['sk-live-SECRET123', 'bob@corp.example', '192.168.1.50', 'C:\\Users\\bob', 'bob']) {
+    assert.ok(!stored.includes(secret), 'the draft must not contain ' + secret);
+  }
+  assert.ok(stored.includes('ModuleNotFoundError'), 'the structured identifier survives');
+});
+
+test('drafts: hostname and internal-network identifiers are dropped on load (defense in depth)', async () => {
+  const load = await loadPlugin();
+  const today = Math.floor(Date.now() / 86400000);
+  load.dataDir.set('drafts.json', JSON.stringify({
+    version: 1, updatedAt: Date.now(), day: today, count: 1,
+    items: [{
+      id: 'keep1', clues: 'x', tool: 'pytest', kind: 'network',
+      ids: ['ECONNRESET', 'db01.corp.local', '192.168.1.9'],
+      sessionId: 's', createdAt: Date.now(), status: 'pending', source: 'failure',
+    }],
+  }));
+  const listed = await callTool(load, 'misakanet_drafts', { action: 'list' });
+  const item = listed.result.items[0];
+  assert.ok(item, 'the draft survives');
+  assert.deepEqual(Array.from(item.ids), ['ECONNRESET'], 'hostname and private IP are dropped, the real error id remains');
+});
+
+test('drafts: an interactive session leaves no silent draft; an unattended one does (gate is real)', async () => {
+  const load = await loadPlugin();
+  await new Promise((r) => setTimeout(r, 30)); // let readCheckpointState settle
+  // will-compose-context 标记本会话为交互（用户在场、装配了本回合）
+  await load.stub.handler({ type: 'event', name: 'will-compose-context', hookId: 'hc-int', data: { sessionId: 's-int', text: 'hello' } });
+  await new Promise((r) => setTimeout(r, 20));
+  await fireFailure(load, 's-int', 'ModuleNotFoundError: No module named "a"');
+  assert.equal(load.dataDir.get('drafts.json'), undefined, 'an interactive session must not leave a silent draft');
+  // control：未被标记为交互的会话仍然静默落草稿
+  await fireFailure(load, 's-unattended', 'ValueError ERR_GATE_ONE');
+  assert.ok(load.dataDir.get('drafts.json'), 'an unattended session still leaves a structured draft');
+});
+
+test('submit_intake: an incomplete lesson is rejected locally before any card or network call', async () => {
+  const load = await loadPlugin();
+  const answer = await callTool(load, 'misakanet_submit_intake', {
+    problem: 'the build failed after an upgrade',
+    fix: 'change the config value',
+    user_confirmed: true,
+  }, { autoClick: false });
+  assert.equal(answer.ok, false);
+  assert.equal(answer.errorCode, 'INTAKE_SHAPE_INVALID');
+  assert.equal(load.requests.length, 0, 'local shape check must run before the network');
+  assert.ok(!load.sent.some((m) => m.type === 'card-update'), 'local shape check must run before the card');
+});
+
+test('submit_intake: a complete lesson still reaches the confirmation card', async () => {
+  const load = await loadPlugin();
+  const answer = await callTool(load, 'misakanet_submit_intake', {
+    problem: '## Root Cause\nconfig value no longer matches the schema\n## Fix\nchange the config value',
+    fix: 'change the config value',
+    trigger: 'after upgrading the package',
+    verification: 'rerun the build and see it pass',
+    user_confirmed: true,
+  });
+  assert.equal(answer.ok, true);
+  assert.ok(load.requests.length >= 1, 'a valid lesson must reach the endpoint after the card click');
+});
+
+
+/* ---------- 1.7.x：get_lesson 合并/缓存、脱敏、工具族、hook_health ---------- */
+
+function rpcResponse(result) {
+  return { ok: true, status: 200, body: JSON.stringify({ jsonrpc: '2.0', id: 1, result }) };
+}
+
+test('get_lesson: merges text and structuredContent; falls back to local cache and labels it', async () => {
+  let calls = 0;
+  const load = await loadPlugin({
+    fetchResult: () => {
+      calls += 1;
+      if (calls === 1) {
+        return rpcResponse({
+          content: [{ type: 'text', text: JSON.stringify({ id: 'lesson-1', title: '示例' }) }],
+          structuredContent: { lesson: { body: '## Root Cause\nconfig mismatch\n## Fix\nchange it' } },
+        });
+      }
+      return { ok: false, message: 'timeout' };
+    },
+  });
+  const first = await callTool(load, 'misakanet_get_lesson', { id: 'lesson-1' });
+  assert.equal(first.ok, true);
+  assert.match(first.result.content, /Root Cause/);
+  assert.equal(first.result.cached, undefined);
+
+  const cached = await callTool(load, 'misakanet_get_lesson', { id: 'lesson-1' });
+  assert.equal(cached.ok, true);
+  assert.equal(cached.result.cached, true);
+  assert.ok(Number.isFinite(cached.result.cache_age_hours));
+  assert.match(cached.result.content, /Root Cause/);
+});
+
+test('get_lesson: --proxy is not mistaken for a mysql -p password; code identifiers survive', async () => {
+  const load = await loadPlugin({
+    fetchResult: () => rpcResponse({
+      content: [{ type: 'text', text: JSON.stringify({
+        id: 'lesson-2',
+        content: 'run npm --proxy http://127.0.0.1:7890 install\npip._vendor.urllib3.exceptions.ReadTimeoutError: timed out',
+      }) }],
+    }),
+  });
+  const answer = await callTool(load, 'misakanet_get_lesson', { id: 'lesson-2' });
+  assert.equal(answer.ok, true);
+  assert.match(answer.result.content, /--proxy/);
+  assert.match(answer.result.content, /pip\._vendor\.urllib3\.exceptions\.ReadTimeoutError/);
+  assert.ok(!answer.result.content.includes('[REDACTED:credential]'));
+});
+
+test('handleToolExecution: failure store gets pytest from uv run pytest, not other', async () => {
+  const load = await loadPlugin();
+  await load.stub.handler({
+    type: 'event', name: 'did-tool-execution',
+    data: { sessionId: 's-family', eventType: 'tool_use', payload: { toolUseId: 'u-family', toolName: 'exec_command', input: { command: 'cd repo && uv run pytest -q' } } },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  await load.stub.handler({
+    type: 'event', name: 'did-tool-execution',
+    data: { sessionId: 's-family', eventType: 'tool_result', payload: { toolUseId: 'u-family', summary: 'pytest failed: 1 failed', exit_code: 1 } },
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-family' } });
+  await new Promise((r) => setTimeout(r, 30));
+  const state = JSON.parse(load.dataDir.get('checkpoint.json') || '{"sessions":{}}');
+  const session = state.sessions['s-family'];
+  assert.equal(session.toolUses['u-family'].tool, 'pytest');
+  assert.equal(session.failures[0].tool, 'pytest');
+});
+
+test('search: per-session hook_health exposes attempts, failures and skip reason', async () => {
+  const load = await loadPlugin({ respond: () => ({ results: [] }) });
+  await load.stub.handler({
+    type: 'event', name: 'will-compose-context', hookId: 'h-health-2',
+    data: { sessionId: 's-health-2', turns: 1 },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  load.sent.length = 0;
+  await load.stub.handler({
+    type: 'tool-call', tool: 'misakanet_search', args: { query: 'anything' }, callId: 'c-health-2', sessionId: 's-health-2',
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  const res = load.sent.filter((m) => m.type === 'tool-result')[0];
+  assert.ok(res && res.ok);
+  const hh = res.result.hook_health;
+  assert.ok(hh, 'search must expose hook_health');
+  assert.ok(hh.hook_calls >= 1);
+  assert.ok(typeof hh.pending_failures === 'number');
+  assert.ok(hh.last_skip_reason, 'the skip reason must be visible');
+});
+
+test('a host bridge that refuses the reply cannot strand the handler', async () => {
+  // B 线健壮性修复（origin/feat/misakanet 1a349a25，Codex review P1）：早先 `return sendResult(...)`
+  // 不 await，宿主桥拒收回包时的 reject 会绕过 handler 的 catch，变成宿主事件循环里的未处理拒绝。
+  // 现在每个回包都 await、catch 自身也被守卫，所以无论 send 失败多少次 handler 都能 resolve。
+  const load = await loadPlugin({ respond: () => ({ results: [] }) });
+  load.stub.send = async () => { throw new Error('bridge down'); };
+  await load.stub.handler({ type: 'tool-call', tool: 'misakanet_search', args: { query: 'x' }, callId: 'c1' });
+  await new Promise((resolve) => setTimeout(resolve, 25));
 });
