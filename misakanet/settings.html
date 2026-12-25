@@ -19,8 +19,8 @@
 
   <div style="font-weight:600;margin-bottom:2px">无人值守草稿</div>
   <div style="color:var(--text-secondary,#6b6b6b);font-size:12px;margin-bottom:6px">
-    当前会话没有可观测的用户交互时，把零命中 / 闭环只留结构化线索到本机草稿（不含原文，最多 100 条）。
-    公开提交仍需用户逐条确认。
+    无人值守会话里，把工具失败 / 零命中 / 闭环只留结构化线索到本机草稿（不含原文，最多 100 条）。
+    草稿只是本地结构化记录，不代表公开、也不会自动外发；公开提交仍需用户逐条确认。
   </div>
   <label style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
     <input id="unattendedDrafts" type="checkbox" style="width:16px;height:16px">
@@ -28,9 +28,9 @@
   </label>
   <label style="display:flex;align-items:flex-start;gap:8px;margin-bottom:14px">
     <input id="draftAutoSubmit" type="checkbox" style="width:16px;height:16px;margin-top:2px">
-    <span>草稿自动提交（默认关）<br>
+    <span>草稿自动提交（预留开关，当前版本不发送）<br>
       <span style="color:var(--text-secondary,#6b6b6b);font-size:12px">
-      仅对无人在场的会话生效；开启后仍只提交结构化线索，不发送原文，也不绕过 misakanet_submit_intake 的确认卡。
+      仅本地结构化草稿，不代表公开、不会自动外发，也不联网；真正公开提交仍必须走 misakanet_submit_intake 的确认卡并由用户点击。
       </span></span>
   </label>
 

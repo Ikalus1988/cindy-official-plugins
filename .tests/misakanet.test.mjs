@@ -41,7 +41,7 @@ const MANIFEST = JSON.parse(readFileSync(join(PACKAGE, 'ghost.json'), 'utf8'));
  */
 let loads = 0;
 
-async function loadPlugin({ respond, fetchResult } = {}) {
+async function loadPlugin({ respond, fetchResult, kv } = {}) {
   const sent = [];
   const requests = [];
   const dataDir = new Map();
@@ -95,6 +95,14 @@ async function loadPlugin({ respond, fetchResult } = {}) {
     Date,
     Promise,
     Buffer,
+    // 设置页同源的 `/kv`：注入一个只有 `/kv` 的 fetch，让测试能覆盖插件设置（如开关关掉）；
+    // 宿主真实环境里也只有 `/kv` 走全局 fetch，其余 HTTP 全走 cindy.fetch。
+    fetch: async (url) => {
+      if (String(url) === '/kv') {
+        return { ok: true, status: 200, json: async () => (kv || {}) };
+      }
+      throw new Error('unexpected global fetch: ' + String(url));
+    },
     // Resolved at call time, not captured: one case replaces `globalThis.setTimeout` to observe
     // the bounded wait the confirmation card schedules, and the sandbox must see that replacement.
     setTimeout: (...args) => globalThis.setTimeout(...args),
@@ -1247,6 +1255,134 @@ test('drafts: a zero-hit search leaves only structured local draft; list/mark_re
   const discarded = await callTool(load, 'misakanet_drafts', { action: 'discard', ids: [id] });
   assert.deepEqual(Array.from(discarded.result.updated), [id]);
   assert.equal(load.requests.length, 1, 'discard must not touch the network');
+});
+
+/* ---------- Phase 1「默默地总结」：失败→结构化本地草稿（1.7.3）----------
+ * 反假绿：这些用例断言的是「失败真的产生了一张结构化草稿、且里面没有原文/敏感串」。
+ * 删掉 handleToolExecution 里那条 queueUnattendedDraft(... 'failure' ...) 调用，第一个用例就会红；
+ * 删掉 userInteractive 的赋值，闸门用例会红；删掉 looksLikeNetworkId，主机名丢弃用例会红。
+ */
+
+// 发一次失败事件：可选先发 tool_use（用来确定工具族）、再发失败 tool_result。
+async function fireFailure(load, sessionId, summary, options = {}) {
+  const useId = options.toolUseId || ('u-' + Math.random().toString(36).slice(2));
+  if (options.command) {
+    await load.stub.handler({
+      type: 'event', name: 'did-tool-execution',
+      data: { sessionId, eventType: 'tool_use', payload: { toolUseId: useId, toolName: 'exec_command', input: { command: options.command } } },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  await load.stub.handler({
+    type: 'event', name: 'did-tool-execution',
+    data: { sessionId, eventType: 'tool_result', payload: { toolUseId: useId, summary, exit_code: 1 } },
+  });
+  await new Promise((r) => setTimeout(r, 120));
+}
+
+test('drafts(failure): a tool failure leaves a structured local draft, never the raw error text', async () => {
+  const load = await loadPlugin();
+  await fireFailure(load, 's-fail', 'ModuleNotFoundError: No module named "requests" at /home/alice/proj/job.py', { command: 'uv run pytest -q' });
+  const stored = load.dataDir.get('drafts.json');
+  assert.ok(stored, 'a tool failure must write drafts.json');
+  const doc = JSON.parse(stored);
+  assert.equal(doc.items.length, 1, 'exactly one structured draft');
+  const item = doc.items[0];
+  assert.equal(item.source, 'failure', 'the source is the failure path');
+  assert.equal(item.kind, 'module-missing', 'the error kind is captured');
+  assert.ok(Array.from(item.ids).includes('ModuleNotFoundError'), 'the structured error id is kept');
+  assert.equal(item.tool, 'pytest', 'the tool family is captured from `uv run pytest`');
+  assert.ok(!stored.includes('/home/alice'), 'a user path must never be stored');
+  assert.ok(!stored.includes('No module named'), 'the raw message must never be stored');
+  assert.ok(!stored.includes('job.py'), 'the script name must never be stored');
+  assert.equal(load.requests.length, 0, 'the failure draft path must not touch the network');
+});
+
+test('drafts(failure): the same failure is deduplicated, not multiplied', async () => {
+  const load = await loadPlugin();
+  const summary = 'ModuleNotFoundError: No module named "x"';
+  await fireFailure(load, 's-dup', summary, { command: 'uv run pytest', toolUseId: 'u-dup-1' });
+  await fireFailure(load, 's-dup', summary, { command: 'uv run pytest', toolUseId: 'u-dup-2' });
+  const doc = JSON.parse(load.dataDir.get('drafts.json'));
+  assert.equal(doc.items.length, 1, 'a repeated identical failure must not add a second draft');
+});
+
+test('drafts(failure): at most one draft per tool+kind per hour (rate limit)', async () => {
+  const load = await loadPlugin();
+  // same kind (command-missing via ENOENT), same tool (other), different error ids.
+  await fireFailure(load, 's-rl', 'ENOENT ERR_ALPHA_ONE');
+  await fireFailure(load, 's-rl', 'ENOENT ERR_BETA_TWO');
+  const doc = JSON.parse(load.dataDir.get('drafts.json'));
+  assert.equal(doc.items.length, 1, 'a second same tool+kind failure within the hour must be dropped');
+});
+
+test('drafts(failure): the daily quota (default 20) caps drafts across kinds', async () => {
+  const load = await loadPlugin();
+  const today = Math.floor(Date.now() / 86400000);
+  const seedItems = [];
+  for (let i = 0; i < 20; i += 1) {
+    seedItems.push({
+      id: 'seed' + i, clues: 'seed ' + i, tool: 'pytest', kind: 'network', ids: ['ERR_SEED' + i],
+      sessionId: 'seed', createdAt: Date.now(), status: 'pending', source: 'failure',
+    });
+  }
+  load.dataDir.set('drafts.json', JSON.stringify({ version: 1, updatedAt: Date.now(), day: today, count: 20, items: seedItems }));
+  await fireFailure(load, 's-quota', 'ModuleNotFoundError: No module named "y"');
+  const doc = JSON.parse(load.dataDir.get('drafts.json'));
+  assert.equal(doc.items.length, 20, 'no draft may be added once the daily quota is reached');
+  assert.ok(!doc.items.some((it) => it.kind === 'module-missing'), 'the over-quota failure is not stored');
+});
+
+test('drafts(failure): turning autoDraftFailures off writes nothing and hits no network', async () => {
+  const load = await loadPlugin({ kv: { autoDraftFailures: false } });
+  await new Promise((r) => setTimeout(r, 30)); // let /kv settings load
+  await fireFailure(load, 's-off', 'ModuleNotFoundError: No module named "z"');
+  assert.equal(load.dataDir.get('drafts.json'), undefined, 'with the switch off, no drafts.json is written');
+  assert.equal(load.requests.length, 0, 'no network');
+  const listed = await callTool(load, 'misakanet_drafts', { action: 'list' });
+  assert.equal(listed.result.counts.total, 0);
+});
+
+test('drafts(failure): secrets, emails, internal IPs and user paths never reach the draft', async () => {
+  const load = await loadPlugin();
+  const summary = 'ModuleNotFoundError at C:\\Users\\bob\\proj\\app.py host 192.168.1.50 email bob@corp.example key sk-live-SECRET123';
+  await fireFailure(load, 's-leak', summary);
+  const stored = load.dataDir.get('drafts.json');
+  assert.ok(stored, 'a structured draft is still written');
+  for (const secret of ['sk-live-SECRET123', 'bob@corp.example', '192.168.1.50', 'C:\\Users\\bob', 'bob']) {
+    assert.ok(!stored.includes(secret), 'the draft must not contain ' + secret);
+  }
+  assert.ok(stored.includes('ModuleNotFoundError'), 'the structured identifier survives');
+});
+
+test('drafts: hostname and internal-network identifiers are dropped on load (defense in depth)', async () => {
+  const load = await loadPlugin();
+  const today = Math.floor(Date.now() / 86400000);
+  load.dataDir.set('drafts.json', JSON.stringify({
+    version: 1, updatedAt: Date.now(), day: today, count: 1,
+    items: [{
+      id: 'keep1', clues: 'x', tool: 'pytest', kind: 'network',
+      ids: ['ECONNRESET', 'db01.corp.local', '192.168.1.9'],
+      sessionId: 's', createdAt: Date.now(), status: 'pending', source: 'failure',
+    }],
+  }));
+  const listed = await callTool(load, 'misakanet_drafts', { action: 'list' });
+  const item = listed.result.items[0];
+  assert.ok(item, 'the draft survives');
+  assert.deepEqual(Array.from(item.ids), ['ECONNRESET'], 'hostname and private IP are dropped, the real error id remains');
+});
+
+test('drafts: an interactive session leaves no silent draft; an unattended one does (gate is real)', async () => {
+  const load = await loadPlugin();
+  await new Promise((r) => setTimeout(r, 30)); // let readCheckpointState settle
+  // will-compose-context 标记本会话为交互（用户在场、装配了本回合）
+  await load.stub.handler({ type: 'event', name: 'will-compose-context', hookId: 'hc-int', data: { sessionId: 's-int', text: 'hello' } });
+  await new Promise((r) => setTimeout(r, 20));
+  await fireFailure(load, 's-int', 'ModuleNotFoundError: No module named "a"');
+  assert.equal(load.dataDir.get('drafts.json'), undefined, 'an interactive session must not leave a silent draft');
+  // control：未被标记为交互的会话仍然静默落草稿
+  await fireFailure(load, 's-unattended', 'ValueError ERR_GATE_ONE');
+  assert.ok(load.dataDir.get('drafts.json'), 'an unattended session still leaves a structured draft');
 });
 
 test('submit_intake: an incomplete lesson is rejected locally before any card or network call', async () => {
