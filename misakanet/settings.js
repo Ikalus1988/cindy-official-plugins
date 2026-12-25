@@ -5,21 +5,31 @@ const DEFAULTS = {
   injectTokenBudget: 1200,
   unattendedDrafts: true,
   draftAutoSubmit: false,
+  autoDraftFailures: true,
+  draftDailyQuota: 20,
 };
 
 const $ = (id) => document.getElementById(id);
+// 保留不在表单里但归一化必须带上的字段（如 autoDraftFailures / draftDailyQuota），
+// 避免用户改其它设置点保存时把它们无声重置。
+let loadedConfig = Object.assign({}, DEFAULTS);
 
 function normalizeBudget(value) {
   const num = Number(value);
   return Number.isFinite(num) && num > 0 ? Math.min(20000, Math.max(100, Math.floor(num))) : DEFAULTS.injectTokenBudget;
 }
 
+function normalizeQuota(value) {
+  const num = Number(value);
+  return Number.isFinite(num) && num >= 0 ? Math.min(200, Math.floor(num)) : DEFAULTS.draftDailyQuota;
+}
+
 function applyConfig(config) {
-  const merged = Object.assign({}, DEFAULTS, config || {});
-  $('injectHook').checked = merged.injectHook !== false;
-  $('injectTokenBudget').value = String(normalizeBudget(merged.injectTokenBudget));
-  $('unattendedDrafts').checked = merged.unattendedDrafts !== false;
-  $('draftAutoSubmit').checked = merged.draftAutoSubmit === true;
+  loadedConfig = Object.assign({}, DEFAULTS, config || {});
+  $('injectHook').checked = loadedConfig.injectHook !== false;
+  $('injectTokenBudget').value = String(normalizeBudget(loadedConfig.injectTokenBudget));
+  $('unattendedDrafts').checked = loadedConfig.unattendedDrafts !== false;
+  $('draftAutoSubmit').checked = loadedConfig.draftAutoSubmit === true;
 }
 
 function readForm() {
@@ -28,6 +38,8 @@ function readForm() {
     injectTokenBudget: normalizeBudget($('injectTokenBudget').value),
     unattendedDrafts: $('unattendedDrafts').checked,
     draftAutoSubmit: $('draftAutoSubmit').checked,
+    autoDraftFailures: loadedConfig.autoDraftFailures !== false,
+    draftDailyQuota: normalizeQuota(loadedConfig.draftDailyQuota),
   };
 }
 

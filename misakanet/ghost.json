@@ -5,8 +5,8 @@
   "name": "MisakaNet 故障记忆",
   "description": "把 MisakaNet 公开故障教训库接进对话：报错、CI 失败、构建或工具崩溃前，先查别人踩过并写清修法。四个查询工具匿名只读，只访问 misakanet.org，无凭证；misakanet_submit_intake 在用户明确确认后，把故障或提问写成公开仓库 Ikalus1988/MisakaNet 的 GitHub issue（公开可见，提交前脱敏），me_inbox 可回头查答复。装上后首轮有轻提示，每 20 轮提醒沉淀；不发你的文件、对话与凭证。发给端点的只有查询词与自报标签（客户端名、版本、系统、随机客户端 id，用于统计独立客户端）；按会话的轮次计数只留本地不上传。",
   "whenToUse": "遇到报错、异常、CI 失败、构建失败、工具崩溃或环境诡异行为时找我，先查这个坑是否已有公开教训；也想查某个技术栈、工具或平台的既往故障与修法时找我；用户之前提过问题、想知道维护者答没答时找我；执行迁移、批量导入等高风险操作之前，也可以找我做一次只读风险预检。",
-  "version": "1.7.2",
-  "releaseNotes": "1.7.2 修复官方通道 failure 提醒的三处交付缺陷（1.7.1 里提醒其实发不出去）：① 宿主对 tool-execution 主题发的实际事件名是 did-tool-execution，旧代码按 topic 名监听，一次都收不到——failure 模式因此静默失效（测试也发 topic 名，假绿）；改为监听 did-tool-execution（依据宿主 plugin-tool-observation 参考与 0.1.206 app 校验 schema）。② will-model-request（真机实际走的注入通道）此前不记注入尝试/成功/跳过，hook_health 在生产里是瞎的；现在每次请求计数并在 misakanet_search 的 hook_health 暴露。③ 提醒原先在装配时就标成已注入，遇到识别不了的请求形状（某些 provider 自定义 body）会回 allow 却把提醒吞掉；改为只在真正产出 transform 后提交，未交付的提醒留到下一次兼容请求补发。另：MANUAL 更正「Cindy 做不到failure 模式」的过时说明。1.7.1 内容：全局默认注入、无人值守结构化草稿 drafts.json + misakanet_drafts、submit_intake 本地形状校验、get_lesson 本地缓存兜底、工具族识别、settings 页（注入开关/预算/草稿自动提交）。",
+  "version": "1.7.3",
+  "releaseNotes": "1.7.3 新增「静默结构化本地草稿」（Phase 1，纯本地、零外发）：无人值守会话里工具失败时，后台把失败转成结构化本地草稿（只含工具族/错误类别/错误标识符，绝不含报错原文或自由文本），经质量门与限频（每日≤20、同 tool+kind 每小时≤1、总量≤100）后写入本机 drafts.json，重复线索去重；看起来像主机名/内网段（FQDN/.lan/.local/私网 IP）的标识符一律丢弃。新增设置 autoDraftFailures（默认开）与 draftDailyQuota（默认 20）。修复既有隐患：userInteractive 从未赋值导致「仅无人值守才落草稿」闸恒真——现在由 will-compose-context 观测到用户交互回合即置真，交互会话不再静默落草稿；drafts.json 写盘加串行锁防并发覆盖。settings 页文案更正：草稿只是本地结构化记录、不代表公开、不会自动外发。本版仍无任何联网或公开提交：draftAutoSubmit 保持空转，公开提交仍必须走 misakanet_submit_intake 确认卡。之前版本：1.7.2 修复官方通道 failure 提醒的三处交付缺陷（1.7.1 里提醒其实发不出去）：① 宿主对 tool-execution 主题发的实际事件名是 did-tool-execution，旧代码按 topic 名监听，一次都收不到——failure 模式因此静默失效（测试也发 topic 名，假绿）；改为监听 did-tool-execution（依据宿主 plugin-tool-observation 参考与 0.1.206 app 校验 schema）。② will-model-request（真机实际走的注入通道）此前不记注入尝试/成功/跳过，hook_health 在生产里是瞎的；现在每次请求计数并在 misakanet_search 的 hook_health 暴露。③ 提醒原先在装配时就标成已注入，遇到识别不了的请求形状（某些 provider 自定义 body）会回 allow 却把提醒吞掉；改为只在真正产出 transform 后提交，未交付的提醒留到下一次兼容请求补发。另：MANUAL 更正「Cindy 做不到failure 模式」的过时说明。1.7.1 内容：全局默认注入、无人值守结构化草稿 drafts.json + misakanet_drafts、submit_intake 本地形状校验、get_lesson 本地缓存兜底、工具族识别、settings 页（注入开关/预算/草稿自动提交）。",
   "author": "Ikalus1988",
   "entry": "main.js",
   "command": "misakanet",
@@ -210,7 +210,7 @@
     },
     {
       "name": "misakanet_drafts",
-      "description": "管理无人值守时自动留在本机的结构化草稿（drafts.json）：只含工具族、错误类别、错误标识符与线索，不含报错/命令原文，按线索去重、最多 100 条，不联网、不写任何外部系统。action=list 列出待处理草稿；discard 丢弃；mark_ready 标记为待提交（后两者带 ids）。标记待提交只改本地状态，不等于公开；真正公开仍必须走 misakanet_submit_intake 的确认卡并由用户点击。",
+      "description": "管理无人值守时把工具失败 / 零命中 / 闭环自动留在本机的结构化草稿（drafts.json）：只含工具族、错误类别、错误标识符与线索，不含报错/命令原文，按线索去重、每天最多 20 条、同 tool+kind 每小时最多 1 条、总量最多 100 条，主机名/内网地址类标识符丢弃，不联网、不写任何外部系统。action=list 列出待处理草稿；discard 丢弃；mark_ready 标记为待提交（后两者带 ids）。标记待提交只改本地状态，不等于公开；真正公开仍必须走 misakanet_submit_intake 的确认卡并由用户点击。",
       "parameters": {
         "type": "object",
         "properties": {

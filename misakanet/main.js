@@ -21,7 +21,7 @@ const FETCH_TIMEOUT_MS = 45000;
 // 它按不可逆外发处理，不确定态只能提示先核对远端状态。
 const READ_TIMEOUT_MS = 20000;
 const READ_RETRY_BACKOFF_MS = 400;
-const PLUGIN_VERSION = '1.7.2';
+const PLUGIN_VERSION = '1.7.3';
 
 /* 客户端标识：每台机器一个稳定 id。
  * 端点会把 X-MisakaNet-Client salt-hash 进 search_signals.client_hint，而 client_hint 是
@@ -162,6 +162,10 @@ const SETTINGS_DEFAULTS = {
   injectTokenBudget: 1200,
   unattendedDrafts: true,
   draftAutoSubmit: false,
+  // Phase 1「默默地总结」：工具失败也落本地结构化草稿（默认开，纯本地、零外发）。
+  autoDraftFailures: true,
+  // 每日草稿上限（与同 tool+kind 每小时 ≤1、总量 ≤100 一起构成限频门）。
+  draftDailyQuota: 20,
   localMemory: true,
 };
 let settingsCache = Object.assign({}, SETTINGS_DEFAULTS);
@@ -169,12 +173,16 @@ let settingsCache = Object.assign({}, SETTINGS_DEFAULTS);
 function normalizeSettings(raw) {
   const value = raw && typeof raw === 'object' ? raw : {};
   const budget = Number(value.injectTokenBudget);
+  const dailyQuota = Number(value.draftDailyQuota);
   return {
     injectHook: value.injectHook !== false,
     injectTokenBudget: Number.isFinite(budget) && budget > 0
       ? Math.min(20000, Math.max(100, Math.floor(budget))) : SETTINGS_DEFAULTS.injectTokenBudget,
     unattendedDrafts: value.unattendedDrafts !== false,
     draftAutoSubmit: value.draftAutoSubmit === true,
+    autoDraftFailures: value.autoDraftFailures !== false,
+    draftDailyQuota: Number.isFinite(dailyQuota) && dailyQuota >= 0
+      ? Math.min(200, Math.floor(dailyQuota)) : SETTINGS_DEFAULTS.draftDailyQuota,
     localMemory: value.localMemory !== false,
   };
 }
@@ -1415,6 +1423,10 @@ function scrubPublicText(text) {
 }
 
 const MEMORY_INJECT_MAX = 2000;
+// 会话内「写操作/校验」滑窗的上限。此前代码多处引用但**从未定义**，导致 feedMemoryUse /
+// feedMemoryResult 每次都抛 ReferenceError（被宿主的 .catch 默默吞掉）——本地闭环经验与
+// 失败后的采集全部静默失效。这里补上定义（同时也是失败→草稿路径能跑通的前提）。
+const MEMORY_WINDOW = 12;
 
 /** 包成注入块：带统一的起始标记，方便在上下文里认出来。 */
 function wrapInjectedContext(text, max) {
@@ -1539,7 +1551,38 @@ const DRAFTS_KIND_LABELS = {
   timeout: '超时', network: '网络错', conflict: '冲突', disk: '磁盘或配额',
   'exit-nonzero': '非零退出', unknown: '一次失败',
 };
-const draftsState = { loaded: false, items: [], degraded: false };
+// `day`/`count` 是每日配额的落盘计数（day = UTC 日桶）；`items` 之外的额外字段向后兼容：
+// 老文件没有这两个字段时，loadDrafts 会从 items 的 createdAt 重新推出来。
+const draftsState = { loaded: false, items: [], degraded: false, day: 0, count: 0 };
+const DRAFT_HOUR_MS = 3600000;
+const DRAFT_DAY_MS = 86400000;
+
+function draftDayOf(ms) {
+  return Math.floor((Number(ms) || 0) / DRAFT_DAY_MS);
+}
+
+/**
+ * 看起来像主机名 / 内网地址的 id 一律丢掉：FQDN（带字母 TLD）、.lan/.local 等内网后缀、
+ * 私网/回环/链路本地 IPv4。这些是脱敏正则最容易漏的网络标识，落盘比报错原文更危险。
+ */
+function looksLikeNetworkId(value) {
+  const text = asString(value).trim();
+  if (!text) return false;
+  const ip = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text);
+  if (ip) {
+    const a = Number(ip[1]);
+    const b = Number(ip[2]);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 169 && b === 254) return true;
+    return false;
+  }
+  if (/\.(lan|local|localhost|internal|intranet|corp|home|home\.arpa|arpa)$/i.test(text)) return true;
+  // 带字母 TLD 的 FQDN（如 db01.example.com、nas.home）。真实错误标识符里不会有这种点分小写形状。
+  if (/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$/.test(text)) return true;
+  return false;
+}
 
 function draftTool(value) {
   const text = asString(value).trim();
@@ -1551,19 +1594,28 @@ function draftKind(value) {
   return Object.prototype.hasOwnProperty.call(DRAFTS_KIND_LABELS, text) ? text : 'unknown';
 }
 
+/** ids 过滤：形状合法、不是主机名/内网地址，最多 3 个。 */
+function draftIds(raw) {
+  return (Array.isArray(raw) ? raw : []).map((id) => asString(id).trim())
+    .filter((id) => id.length >= 4 && id.length <= 40 && /^[A-Za-z0-9_.-]+$/.test(id))
+    .filter((id) => !looksLikeNetworkId(id))
+    .slice(0, 3);
+}
+
 function sanitizeDraft(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const clues = asString(raw.clues).trim().slice(0, 120);
   const tool = draftTool(raw.tool);
   const kind = draftKind(raw.kind);
-  const ids = (Array.isArray(raw.ids) ? raw.ids : []).map((id) => asString(id).trim())
-    .filter((id) => id.length >= 4 && id.length <= 40 && /^[A-Za-z0-9_.-]+$/.test(id)).slice(0, 3);
+  const ids = draftIds(raw.ids);
   if (!clues && !ids.length && kind === 'unknown') return null;
   const sessionId = asString(raw.sessionId).slice(0, 128);
   const status = ['pending', 'ready', 'discarded'].indexOf(asString(raw.status)) !== -1
     ? asString(raw.status) : 'pending';
   const createdAt = Number(raw.createdAt) > 0 ? Number(raw.createdAt) : Date.now();
-  const source = raw.source === 'closed-loop' ? 'closed-loop' : 'zero-hit';
+  // Phase 1：工具失败也是合法来源（source='failure'）。
+  const source = ['closed-loop', 'zero-hit', 'failure'].indexOf(asString(raw.source)) !== -1
+    ? asString(raw.source) : 'zero-hit';
   const id = asString(raw.id).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64)
     || ('d' + Math.abs(hash32([tool, kind, ids.join(','), clues, sessionId].join('|'))));
   return { id, clues, tool, kind, ids, sessionId, createdAt, status, source };
@@ -1571,6 +1623,16 @@ function sanitizeDraft(raw) {
 
 function draftKeyOf(item) {
   return [item.tool, item.kind, (item.ids || []).join(','), item.clues || ''].join('|');
+}
+
+// 简单写锁：把 drafts.json 的读改写串行化（真互斥：后到的独立调用排在链上等前一个完成），
+// 避免并发失败回包同时读旧值再各自覆盖。调用方把「读 → 改 → 写」整体放进这个临界区，
+// 临界区内部调用的 saveDrafts 是去锁的底层写，不要嵌套再取锁。
+let draftsWriteChain = Promise.resolve();
+function withDraftsLock(fn) {
+  const run = draftsWriteChain.then(fn, fn);
+  draftsWriteChain = run.then(() => undefined, () => undefined);
+  return run;
 }
 
 function hash32(text) {
@@ -1593,8 +1655,22 @@ async function loadDrafts() {
       const items = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.items) ? parsed.items : []);
       draftsState.items = items.map(sanitizeDraft).filter(Boolean)
         .sort((a, b) => b.createdAt - a.createdAt).slice(0, DRAFTS_MAX);
+      // 每日配额计数：优先用落盘的 day/count；没有（老文件）就从 items 的 createdAt 推。
+      const today = draftDayOf(Date.now());
+      const storedDay = parsed && typeof parsed === 'object' ? Number(parsed.day) : NaN;
+      if (storedDay === today && Number.isFinite(Number(parsed.count))) {
+        draftsState.day = today;
+        draftsState.count = Math.max(0, Math.floor(Number(parsed.count)));
+      } else {
+        draftsState.day = today;
+        draftsState.count = draftsState.items.filter((item) => draftDayOf(item.createdAt) === today).length;
+      }
+    } else {
+      draftsState.day = draftDayOf(Date.now());
+      draftsState.count = 0;
     }
   } catch (error) {
+    // 读坏了不当成「没有草稿」：先不写盘，避免用空表覆盖可能是好的文件。
     draftsState.degraded = true;
   }
   return draftsState;
@@ -1604,7 +1680,10 @@ async function saveDrafts() {
   if (draftsState.degraded) return;
   draftsState.items = draftsState.items.filter(Boolean)
     .sort((a, b) => b.createdAt - a.createdAt).slice(0, DRAFTS_MAX);
-  const content = JSON.stringify({ version: 1, updatedAt: Date.now(), items: draftsState.items });
+  const content = JSON.stringify({
+    version: 1, updatedAt: Date.now(), day: draftsState.day, count: draftsState.count, items: draftsState.items,
+  });
+  // 底层写：不加锁；调用方已在 withDraftsLock 临界区内（见 queueUnattendedDraft / handleDraftsCall）。
   try {
     await cindy.send({ type: 'fs-request', op: 'write', root: 'data', path: DRAFTS_FILE, content });
   } catch (error) {
@@ -1653,32 +1732,54 @@ function draftSignalFromText(text) {
   return { tool: 'other', kind, ids, clues };
 }
 
-/** 零命中 / 闭环时只落结构化线索；不保存查询原文，也不触发任何公开提交。 */
+/** 零命中 / 闭环 / 工具失败时只落结构化线索；不保存原文，也不触发任何公开提交。 */
 async function queueUnattendedDraft(session, signal, source, sessionId) {
   if (settingsCache.unattendedDrafts === false) return;
+  // Phase 1：工具失败另有自己的开关（默认开）；关掉后失败路径零写入。
+  if (source === 'failure' && settingsCache.autoDraftFailures === false) return;
+  // 「仅无人值守才落草稿」闸：userInteractive 由 handleComposeContext 在观测到用户驱动的
+  // 回合时置 true；置 true 的会话不再静默落草稿。详见 handleComposeContext 处的诚实边界说明。
   if (!isUnattendedSession(session)) return;
   const info = signal || {};
   const tool = draftTool(info.tool || 'other');
   const kind = draftKind(info.kind);
   const clues = asString(info.clues).trim().slice(0, 120);
-  const ids = (info.ids || []).slice(0, 3);
-  if (!clues && !ids.length && kind === 'unknown') return;
-  await loadDrafts();
-  if (draftsState.degraded) return;
+  const ids = draftIds(info.ids);
+  // 质量门：至少一个结构化标识符，或至少认得出来类别；否则太糊，不落。
+  if (ids.length < 1 && kind === 'unknown') return;
   const status = settingsCache.draftAutoSubmit === true ? 'ready' : 'pending';
-  const item = sanitizeDraft({ clues, tool, kind, ids, sessionId, source, status, createdAt: Date.now() });
-  if (!item) return;
-  const key = draftKeyOf(item);
-  const existing = draftsState.items.find((row) => draftKeyOf(row) === key && row.status === 'pending');
-  if (existing) {
-    existing.createdAt = Date.now();
-    existing.sessionId = item.sessionId;
-    existing.clues = item.clues;
-    existing.source = item.source;
-  } else {
+  await withDraftsLock(async () => {
+    await loadDrafts();
+    if (draftsState.degraded) return;
+    const now = Date.now();
+    const today = draftDayOf(now);
+    if (draftsState.day !== today) { draftsState.day = today; draftsState.count = 0; }
+    const item = sanitizeDraft({ clues, tool, kind, ids, sessionId, source, status, createdAt: now });
+    if (!item) return;
+    const key = draftKeyOf(item);
+    // 去重：同一条线索（tool+kind+ids+clues）已经 pending 就只刷新时间，不新增、不占配额。
+    const existing = draftsState.items.find((row) => draftKeyOf(row) === key && row.status === 'pending');
+    if (existing) {
+      existing.createdAt = now;
+      existing.sessionId = item.sessionId;
+      existing.clues = item.clues;
+      existing.source = item.source;
+      await saveDrafts();
+      return;
+    }
+    // 每日配额（默认 20）：到顶后当天不再新增（去重刷新不受限）。
+    const dailyQuota = Number(settingsCache.draftDailyQuota);
+    const quotaLimit = Number.isFinite(dailyQuota) && dailyQuota >= 0
+      ? dailyQuota : SETTINGS_DEFAULTS.draftDailyQuota;
+    if (quotaLimit <= 0 || draftsState.count >= quotaLimit) return;
+    // 同 tool+kind 每小时最多 1 条：防止同一类错误在短时间内刷屏。
+    const hourAgo = now - DRAFT_HOUR_MS;
+    if (draftsState.items.some((row) => row.tool === item.tool && row.kind === item.kind
+      && Number(row.createdAt) >= hourAgo)) return;
     draftsState.items.unshift(item);
-  }
-  await saveDrafts();
+    draftsState.count += 1;
+    await saveDrafts();
+  });
 }
 
 async function writeZeroHitDraft(query, msg) {
@@ -1729,10 +1830,13 @@ async function handleDraftsCall(args, callId) {
   }
   const status = action === 'discard' ? 'discarded' : 'ready';
   const updated = [];
-  for (const item of draftsState.items) {
-    if (ids.indexOf(item.id) !== -1) { item.status = status; updated.push(item.id); }
-  }
-  if (updated.length) await saveDrafts();
+  await withDraftsLock(async () => {
+    await loadDrafts();
+    for (const item of draftsState.items) {
+      if (ids.indexOf(item.id) !== -1) { item.status = status; updated.push(item.id); }
+    }
+    if (updated.length) await saveDrafts();
+  });
   return await sendResult(callId, true, {
     ok: true,
     action,
@@ -2791,13 +2895,26 @@ async function handleToolExecution(msg) {
     session.agentSearched = false;
     // 又失败了一次 → 重新武装提醒（提醒仍然只给一次）。
     session.nudgeInjected = false;
-    feedMemoryResult(session, payload, true, {
+    try {
+      feedMemoryResult(session, payload, true, {
+        kind: errorKindFrom(text),
+        ids: errorIdsFrom(text),
+        exit: exitCodeFrom(payload, text),
+      }, paired);
+    } catch (error) {
+      /* 本地记忆采集失败不能连累下面的失败草稿 */
+    }
+    // Phase 1「默默地总结」：失败 → 本地结构化草稿。只传结构化 signal（工具族 / 错误类别 /
+    // 错误标识符），**绝不传报错原文或任何自由文本**。限频/去重/主机名过滤 → queueUnattendedDraft。
+    // 这条路径只写本机 drafts.json：不联网、不调 submit_intake/irreversibleCall/cindy.fetch。
+    const draftToolFamily = family !== 'other' ? family : (paired.name || toolNameFrom(payload) || 'other');
+    void queueUnattendedDraft(session, {
+      tool: draftToolFamily,
       kind: errorKindFrom(text),
       ids: errorIdsFrom(text),
-      exit: exitCodeFrom(payload, text),
-    }, paired);
+    }, 'failure', sessionId).catch(() => {});
   } else if (eventType === 'tool_result' || eventType === 'tool_result_full') {
-    feedMemoryResult(session, payload, false, null, null);
+    try { feedMemoryResult(session, payload, false, null, null); } catch (error) { /* 同上，采集失败不影响主流程 */ }
   }
   // 闭环检测：FAIL → 写 → 校验通过 成立就落一条本地经验（只有这时才写盘）。
   await maybeRecordClosedLoop(session, sessionId);
@@ -3045,6 +3162,16 @@ function handleComposeContext(msg) {
   try {
     const data = (msg && msg.data) || {};
     const sessionId = asString(data.sessionId);
+    // 「仅无人值守才落草稿」闸的可观测量：`will-compose-context` 只在用户把本插件选中/装配进
+    // 回合时触发（用户在场、走的是交互回合）。看到它就标记本会话为交互会话，后续失败不再静默
+    // 落草稿。诚实边界：常驻通道下宿主可能不发 compose-context，此时该会话被视为无人值守
+    // （这正是静默后台草稿的默认意图）——无法仅凭工具事件可靠区分「真人交互 / 定时任务」，
+    // 所以只采信这一个可观测信号，不凭猜。
+    if (sessionId && checkpointStateCache && checkpointStateCache.sessions) {
+      const interactiveSession = checkpointStateCache.sessions[sessionId]
+        || (checkpointStateCache.sessions[sessionId] = { turns: 0, announced: true });
+      interactiveSession.userInteractive = true;
+    }
     if (!sessionId || !checkpointStateCache) {
       answer('allow', null, 'no-session-cache');
       return;
