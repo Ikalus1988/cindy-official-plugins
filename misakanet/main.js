@@ -2931,7 +2931,7 @@ function buildInjectionBlocks(sessionId, userText) {
     const lines = [];
     lines.push('[MisakaNet] 上一轮有工具调用失败。在**动手或重试之前**先查一次已有教训（盲目重试就是重复犯错）：');
     lines.push('  misakanet_search(query=' + JSON.stringify(failures[failures.length - 1].text) +
-      ')  # 查不到就用 misakanet_submit_intake 提一条，别先猜。');
+      ')  # 先换关键词再搜；是否上报由用户明确确认，别自行提交。');
     const hit = session.hit || null;
     if (hit && hit.id) {
       lines.push('  上一轮已经查到：`' + hit.id + '`' + (hit.title ? '（' + hit.title + '）' : '') +

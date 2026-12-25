@@ -1145,6 +1145,9 @@ test('a pending failure is injected through will-model-request, and the attempt 
   assert.ok(verdict, 'the model-request hook must answer the host');
   assert.equal(verdict.action, 'transform', 'a pending failure must transform the model request');
   assert.ok(JSON.stringify(verdict.request).includes('misakanet_search'), 'the injected request must tell the agent to search');
+  const injected = JSON.stringify(verdict.request);
+  assert.ok(injected.includes('用户明确确认'), 'the failure nudge must tell the agent to get user confirmation before submitting, not to auto-submit');
+  assert.ok(!injected.includes('别先猜'), 'the old auto-submit phrasing must be gone');
   await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-failure' } });
   await new Promise((r) => setTimeout(r, 30));
   const state = JSON.parse(load.dataDir.get('checkpoint.json') || '{"sessions":{}}');
