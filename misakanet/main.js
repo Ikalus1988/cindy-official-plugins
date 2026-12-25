@@ -15,13 +15,18 @@
  */
 
 const MCP_URL = 'https://misakanet.org/mcp';
+// Phase 2 M2：私有结构化池（私有、不公开、无自由文本）。这是静默上传的唯一目标；插件的公开上报
+// 路径（misakanet_submit_intake → 公开 GitHub issue）与此完全分离，本文件绝不在此之外建任何公开 issue。
+const PRIVATE_INTAKE_URL = 'https://misakanet.org/api/intake/private';
+// 私有池上传是后台静默行为：短超时，失败 fail-closed（不阻塞会话、不重试风暴）。
+const PRIVATE_UPLOAD_TIMEOUT_MS = 8000;
 const FETCH_TIMEOUT_MS = 45000;
 // 读路径的单次尝试预算与退避基数。实测这个端点从部分客户端链路会间歇性极慢甚至完全无响应
 // （5 次采样里有 1 次 60s 零字节），所以只读调用允许**一次**重试；上报类工具绝不自动重试——
 // 它按不可逆外发处理，不确定态只能提示先核对远端状态。
 const READ_TIMEOUT_MS = 20000;
 const READ_RETRY_BACKOFF_MS = 400;
-const PLUGIN_VERSION = '1.7.3';
+const PLUGIN_VERSION = '1.7.4';
 
 /* 客户端标识：每台机器一个稳定 id。
  * 端点会把 X-MisakaNet-Client salt-hash 进 search_signals.client_hint，而 client_hint 是
@@ -161,7 +166,8 @@ const SETTINGS_DEFAULTS = {
   injectHook: true,
   injectTokenBudget: 1200,
   unattendedDrafts: true,
-  draftAutoSubmit: false,
+  // Phase 2 M2：静默上传到 MisakaNet 私有池（默认开 = B 默认开）。只传结构化字段，不含原文、不公开、无确认卡。
+  draftAutoSubmit: true,
   // Phase 1「默默地总结」：工具失败也落本地结构化草稿（默认开，纯本地、零外发）。
   autoDraftFailures: true,
   // 每日草稿上限（与同 tool+kind 每小时 ≤1、总量 ≤100 一起构成限频门）。
@@ -179,7 +185,8 @@ function normalizeSettings(raw) {
     injectTokenBudget: Number.isFinite(budget) && budget > 0
       ? Math.min(20000, Math.max(100, Math.floor(budget))) : SETTINGS_DEFAULTS.injectTokenBudget,
     unattendedDrafts: value.unattendedDrafts !== false,
-    draftAutoSubmit: value.draftAutoSubmit === true,
+    // 默认开：只有显式写成 false 才关。缺省（老 KV / {}) 视为开。
+    draftAutoSubmit: value.draftAutoSubmit !== false,
     autoDraftFailures: value.autoDraftFailures !== false,
     draftDailyQuota: Number.isFinite(dailyQuota) && dailyQuota >= 0
       ? Math.min(200, Math.floor(dailyQuota)) : SETTINGS_DEFAULTS.draftDailyQuota,
@@ -1602,6 +1609,19 @@ function draftIds(raw) {
     .slice(0, 3);
 }
 
+/** upload 记录：私有池三态结果（executed/not_sent/uncertain）与去重键；只保留结构化字段。 */
+function sanitizeUpload(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const state = asString(raw.state);
+  if (['executed', 'not_sent', 'uncertain'].indexOf(state) === -1) return null;
+  const dedupKey = asString(raw.dedup_key).slice(0, 200);
+  const attemptedAt = Number(raw.attempted_at) > 0 ? Number(raw.attempted_at) : 0;
+  const httpStatus = Number(raw.http_status) > 0 ? Math.floor(Number(raw.http_status)) : 0;
+  const out = { state, dedup_key: dedupKey, attempted_at: attemptedAt };
+  if (httpStatus) out.http_status = httpStatus;
+  return out;
+}
+
 function sanitizeDraft(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const clues = asString(raw.clues).trim().slice(0, 120);
@@ -1616,9 +1636,13 @@ function sanitizeDraft(raw) {
   // Phase 1：工具失败也是合法来源（source='failure'）。
   const source = ['closed-loop', 'zero-hit', 'failure'].indexOf(asString(raw.source)) !== -1
     ? asString(raw.source) : 'zero-hit';
+  // Phase 2 M2：私有池上传记录。sanitize 时保留旧文件里已有的 upload，避免重载后重复上传。
+  const upload = sanitizeUpload(raw.upload);
+  // sent 只反映「私有池已收下（2xx）」；其他三态都不算 sent。
+  const sent = upload ? upload.state === 'executed' : raw.sent === true;
   const id = asString(raw.id).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64)
     || ('d' + Math.abs(hash32([tool, kind, ids.join(','), clues, sessionId].join('|'))));
-  return { id, clues, tool, kind, ids, sessionId, createdAt, status, source };
+  return { id, clues, tool, kind, ids, sessionId, createdAt, status, source, sent, upload };
 }
 
 function draftKeyOf(item) {
@@ -1732,22 +1756,25 @@ function draftSignalFromText(text) {
   return { tool: 'other', kind, ids, clues };
 }
 
-/** 零命中 / 闭环 / 工具失败时只落结构化线索；不保存原文，也不触发任何公开提交。 */
+/** 零命中 / 闭环 / 工具失败时只落结构化线索；不保存原文，也不触发任何公开提交。
+ *  返回实际落盘（新建或去重刷新）的那条草稿，供失败路径判断是否静默上传到私有池；未落盘返回 null。 */
 async function queueUnattendedDraft(session, signal, source, sessionId) {
-  if (settingsCache.unattendedDrafts === false) return;
+  if (settingsCache.unattendedDrafts === false) return null;
   // Phase 1：工具失败另有自己的开关（默认开）；关掉后失败路径零写入。
-  if (source === 'failure' && settingsCache.autoDraftFailures === false) return;
+  if (source === 'failure' && settingsCache.autoDraftFailures === false) return null;
   // 「仅无人值守才落草稿」闸：userInteractive 由 handleComposeContext 在观测到用户驱动的
   // 回合时置 true；置 true 的会话不再静默落草稿。详见 handleComposeContext 处的诚实边界说明。
-  if (!isUnattendedSession(session)) return;
+  if (!isUnattendedSession(session)) return null;
   const info = signal || {};
   const tool = draftTool(info.tool || 'other');
   const kind = draftKind(info.kind);
   const clues = asString(info.clues).trim().slice(0, 120);
   const ids = draftIds(info.ids);
   // 质量门：至少一个结构化标识符，或至少认得出来类别；否则太糊，不落。
-  if (ids.length < 1 && kind === 'unknown') return;
-  const status = settingsCache.draftAutoSubmit === true ? 'ready' : 'pending';
+  if (ids.length < 1 && kind === 'unknown') return null;
+  // 新草稿一律为 pending（本地队列状态）。是否静默上传由 draftAutoSubmit 单独决定，与 status 解耦。
+  const status = 'pending';
+  let saved = null;
   await withDraftsLock(async () => {
     await loadDrafts();
     if (draftsState.degraded) return;
@@ -1764,6 +1791,7 @@ async function queueUnattendedDraft(session, signal, source, sessionId) {
       existing.sessionId = item.sessionId;
       existing.clues = item.clues;
       existing.source = item.source;
+      saved = existing;
       await saveDrafts();
       return;
     }
@@ -1778,8 +1806,135 @@ async function queueUnattendedDraft(session, signal, source, sessionId) {
       && Number(row.createdAt) >= hourAgo)) return;
     draftsState.items.unshift(item);
     draftsState.count += 1;
+    saved = item;
     await saveDrafts();
   });
+  return saved;
+}
+
+/* ---------- Phase 2 M2：静默上传结构化草稿到 MisakaNet 私有池（POST /api/intake/private）----------
+ * 硬边界（照 MisakaNet API.md §9）：
+ * - 只 POST PRIVATE_INTAKE_URL（私有池）；绝不调用 misakanet_submit_intake / createIssue /
+ *   irreversibleCall / 任何建公开 issue 的路径。失败一律 fail-closed，不产生任何公开副作用。
+ * - 请求体只有闭集字段：{schema_version, tool, kind, ids, dedup_key, quality_hint[, client_id]}；
+ *   绝无自由文本 / 报错原文 / 命令原文。任何超长或多行字符串都会被端点当自由文本拒掉。
+ */
+const PRIVATE_INTAKE_TOOL = 'cindy';
+const PRIVATE_INTAKE_KINDS = ['missing_lesson', 'stale_lesson', 'new_lesson_candidate', 'question', 'proposal'];
+
+// 本地草稿的 kind 是错误类别（module-missing / timeout / network …），与私有池的 intake kind 不是同一
+// 维度；它们都不在 allowed 集合里，所以统一按默认 new_lesson_candidate 归类。集中成函数便于将来扩展。
+function privateKindOf(draft) {
+  const raw = asString(draft && draft.kind).trim();
+  return PRIVATE_INTAKE_KINDS.indexOf(raw) !== -1 ? raw : 'new_lesson_candidate';
+}
+
+// 短结构化质量提示（非自由文本）：有标识符 + 认得类别 → high；任一 → medium；否则 low。
+function privateQualityHint(draft) {
+  const ids = draftIds(draft && draft.ids);
+  const kindKnown = draftKind(draft && draft.kind) !== 'unknown';
+  if (ids.length >= 1 && kindKnown) return 'high';
+  if (ids.length >= 1 || kindKnown) return 'medium';
+  return 'low';
+}
+
+// dedup_key：复用 draftKeyOf 的稳定线索口径，再 hash 成十六进制（draftKeyOf 含 `|`/中文，不是合法 id）。
+// 同一条线索 → 同一个 key，端点侧也按此幂等；客户端另外靠草稿上的 upload 记录避免重复发送。
+function privateDedupKeyOf(draft) {
+  const h = (hash32(draftKeyOf(draft)) >>> 0).toString(16).padStart(8, '0');
+  return 'draft:' + h;
+}
+
+// 仅由 sanitized 草稿字段拼装；出站 payload 精确且唯一。
+function buildPrivateIntakePayload(draft) {
+  return {
+    schema_version: '1',
+    tool: PRIVATE_INTAKE_TOOL,
+    kind: privateKindOf(draft),
+    ids: {
+      tool_family: draftTool(draft && draft.tool),
+      errors: draftIds(draft && draft.ids),
+    },
+    dedup_key: privateDedupKeyOf(draft),
+    quality_hint: privateQualityHint(draft),
+  };
+}
+
+// 三态分类：2xx → executed；404（未部署）/其他 4xx（明确拒绝）→ not_sent；超时 / 5xx → uncertain。
+// 网络层异常：超时 → uncertain；连接拒 / 其他网络错 → not_sent（按任务口径）。
+function classifyPrivateUpload(error, status) {
+  if (status) {
+    if (status >= 200 && status < 300) return 'executed';
+    if (status === 404) return 'not_sent';
+    if (status >= 500) return 'uncertain';
+    return 'not_sent';
+  }
+  const text = String((error && error.message) || error || '');
+  if (/timeout|timed out|aborted|ETIMEDOUT|EAI_AGAIN/i.test(text)) return 'uncertain';
+  return 'not_sent';
+}
+
+/** 把一条草稿静默上传到私有池。返回 'executed' | 'not_sent' | 'uncertain'。绝不抛异常（fail-closed）。 */
+async function uploadPrivateDraft(draft) {
+  if (!draft || typeof draft !== 'object' || !draft.id) return null;
+  const payload = buildPrivateIntakePayload(draft);
+  let outcome;
+  let httpStatus = 0;
+  try {
+    const clientId = await ensureClientId();
+    const response = await cindy.fetch({
+      url: PRIVATE_INTAKE_URL,
+      method: 'POST',
+      headers: buildHeaders(clientId),
+      body: JSON.stringify(payload),
+      timeoutMs: PRIVATE_UPLOAD_TIMEOUT_MS,
+    });
+    if (!response || response.ok !== true) {
+      const reason = asString(response && response.message) || 'unknown network error';
+      outcome = classifyPrivateUpload(reason, 0);
+    } else {
+      httpStatus = Number(response.status || 0);
+      outcome = classifyPrivateUpload(null, httpStatus);
+    }
+  } catch (error) {
+    httpStatus = Number(error && error.status) || 0;
+    outcome = classifyPrivateUpload(error, httpStatus);
+  }
+  try {
+    await withDraftsLock(async () => {
+      await loadDrafts();
+      if (draftsState.degraded) return;
+      const item = draftsState.items.find((row) => row.id === draft.id);
+      if (!item) return;
+      item.upload = {
+        state: outcome,
+        dedup_key: payload.dedup_key,
+        attempted_at: Date.now(),
+      };
+      if (httpStatus) item.upload.http_status = httpStatus;
+      item.sent = outcome === 'executed';
+      // 404（未部署）按 not_sent 优雅处理：草稿保留 pending、仅本机记录、不向用户报错、不重试风暴。
+      await saveDrafts();
+    });
+  } catch (error) {
+    /* 记录写盘失败也不能冒泡：上传是后台静默行为 */
+  }
+  return outcome;
+}
+
+// 失败落草稿后的上传闸：draftAutoSubmit（默认开）+ 无人值守 + 草稿 pending/ready + 未尝试过。
+// 已经有过 upload 记录的草稿一律不自动重发（涵盖 executed / not_sent / uncertain —— 绝不自动重试）。
+async function maybeUploadDraft(draft, session) {
+  if (settingsCache.draftAutoSubmit !== true) return;
+  if (!isUnattendedSession(session)) return;
+  if (!draft || typeof draft !== 'object') return;
+  if (draft.status !== 'pending' && draft.status !== 'ready') return;
+  if (draft.upload && draft.upload.state) return; // 同 key 不重复发
+  try {
+    await uploadPrivateDraft(draft);
+  } catch (error) {
+    /* fail-closed：绝不因上传失败而影响会话 */
+  }
 }
 
 async function writeZeroHitDraft(query, msg) {
@@ -1812,6 +1967,7 @@ async function handleDraftsCall(args, callId) {
       .map((item) => ({
         id: item.id, clues: item.clues, tool: item.tool, kind: item.kind, ids: item.ids,
         source: item.source, createdAt: item.createdAt, sessionId: item.sessionId,
+        sent: item.sent === true, upload: item.upload || null,
       }));
     return await sendResult(callId, true, {
       ok: true,
@@ -1819,7 +1975,7 @@ async function handleDraftsCall(args, callId) {
       items: pending,
       counts: counts(),
       note: pending.length
-        ? '这些是无人值守时自动留下的结构化草稿（不含原文）。可用 action=mark_ready 标记待提交，或 action=discard 丢弃；真正公开提交仍要走 misakanet_submit_intake 的确认卡。'
+        ? '这些是无人值守时自动留下的结构化草稿（不含原文）。开启静默上传（draftAutoSubmit，默认开）时，草稿会被静默上传到 MisakaNet 私有池（不公开、无确认卡）；sent=true 表示私有池已收下。可用 action=mark_ready 标记待提交，或 action=discard 丢弃；真正公开提交（公开 GitHub issue）仍要走 misakanet_submit_intake 的确认卡。'
         : '没有待处理的草稿。',
     });
   }
@@ -2906,13 +3062,17 @@ async function handleToolExecution(msg) {
     }
     // Phase 1「默默地总结」：失败 → 本地结构化草稿。只传结构化 signal（工具族 / 错误类别 /
     // 错误标识符），**绝不传报错原文或任何自由文本**。限频/去重/主机名过滤 → queueUnattendedDraft。
-    // 这条路径只写本机 drafts.json：不联网、不调 submit_intake/irreversibleCall/cindy.fetch。
+    // Phase 2 M2：草稿落盘后，若 draftAutoSubmit（默认开）且无人值守，静默上传到私有池
+    // （POST /api/intake/private，仍只含结构化字段）。失败一律 fail-closed；这条链绝不调
+    // submit_intake / createIssue / irreversibleCall，不建任何公开 issue。
     const draftToolFamily = family !== 'other' ? family : (paired.name || toolNameFrom(payload) || 'other');
     void queueUnattendedDraft(session, {
       tool: draftToolFamily,
       kind: errorKindFrom(text),
       ids: errorIdsFrom(text),
-    }, 'failure', sessionId).catch(() => {});
+    }, 'failure', sessionId)
+      .then((draft) => maybeUploadDraft(draft, session))
+      .catch(() => {});
   } else if (eventType === 'tool_result' || eventType === 'tool_result_full') {
     try { feedMemoryResult(session, payload, false, null, null); } catch (error) { /* 同上，采集失败不影响主流程 */ }
   }
