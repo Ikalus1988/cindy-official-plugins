@@ -1364,3 +1364,13 @@ test('search: per-session hook_health exposes attempts, failures and skip reason
   assert.ok(typeof hh.pending_failures === 'number');
   assert.ok(hh.last_skip_reason, 'the skip reason must be visible');
 });
+
+test('a host bridge that refuses the reply cannot strand the handler', async () => {
+  // B 线健壮性修复（origin/feat/misakanet 1a349a25，Codex review P1）：早先 `return sendResult(...)`
+  // 不 await，宿主桥拒收回包时的 reject 会绕过 handler 的 catch，变成宿主事件循环里的未处理拒绝。
+  // 现在每个回包都 await、catch 自身也被守卫，所以无论 send 失败多少次 handler 都能 resolve。
+  const load = await loadPlugin({ respond: () => ({ results: [] }) });
+  load.stub.send = async () => { throw new Error('bridge down'); };
+  await load.stub.handler({ type: 'tool-call', tool: 'misakanet_search', args: { query: 'x' }, callId: 'c1' });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+});
