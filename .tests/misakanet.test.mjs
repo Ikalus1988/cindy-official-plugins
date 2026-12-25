@@ -457,18 +457,19 @@ test('me_inbox: two references at once is refused, and nothing is sent', async (
   assert.equal(load.requests.length, 0, 'an ambiguous lookup must not reach the endpoint');
 });
 
-test('the manifest declares turn + tool-execution subscriptions, the compose hook, resident launch and notice', async () => {
-  // The fields are the plugin's whole reason for being resident: without the turn counter the
-  // checkpoint reminder never runs; without `tool-execution` + the `will-compose-context` hook
-  // the failure mode cannot exist (2026-12-03: the official channel was missing it, while the
-  // community channel had shipped it — a manifest that only promises `turn` is a lie about the
-  // behaviour, the same reason the marketplace brief had to be corrected once).
+test('the manifest declares global failure observation and the default-on model-request hook', async () => {
+  // `tool-execution` is the global topic that observes failures in every task; the actual host
+  // event name is `did-tool-execution` (asserted below). `will-compose-context` only runs for
+  // tasks that manually selected this plugin, so it cannot deliver reminders to all sessions;
+  // `will-model-request` + `defaultOn: true` is the host's global optimization-hook channel.
   assert.deepEqual(MANIFEST.subscribe, {
     topics: ['turn', 'tool-execution'],
-    hooks: ['will-compose-context'],
+    hooks: ['will-model-request'],
+    defaultOn: true,
   });
   assert.equal(MANIFEST.launch, 'resident');
   assert.equal(MANIFEST.notify, true);
+  assert.equal(MANIFEST.minCindyVersion, '0.1.144');
 });
 
 test('the first turn announces once, then the reminder comes every 10 turns from the 20th', async () => {
@@ -1052,94 +1053,241 @@ test('the tracked session list stays bounded', async () => {
   assert.ok(count <= 20, `the tracked session list must stay bounded, got ${count}`);
 });
 
-/* ---------- failure 模式（2026-12-03 新增） ----------
- * 官方通道此前完全没有 failure 模式：工具调用失败后不会提醒「重试前先查」。
- * 这组测试锁三件事：
- *   1. 失败的 tool-result 被记进 session.failures，并置 searchDue；
- *   2. 下一轮 will-compose-context 真的产出 blocks（不是只有计数）；
- *   3. 注入失败/跳过时留下可观测痕迹（injectAttempts / lastSkipReason），
- *      且 hook_health 能通过工具返回暴露给调用方 —— 这是 MisakaNet#6177 的诉求。
+/* ---------- failure 模式（1.7.1 修复：全局 did-tool-execution + defaultOn will-model-request） ----------
+ * 1.7.0 的两个静默失效点都锁进回归：
+ *   1. 宿主 tool-execution 主题的实际事件名是 did-tool-execution，不是 topic 名 tool-execution；
+ *   2. 注入不再依赖只对「任务里手动选中插件」生效的 will-compose-context，而是
+ *      subscribe.defaultOn 的 will-model-request payload 阶段，对所有本机任务生效。
+ * 反假绿：断言失败提醒真的出现在返回的 transform.request 里，而不是只看到 action/flag。
  */
 
-const failedTool = (toolUseId, text) => ({
+const wait = (ms = 40) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const failedTool = (sessionId, toolUseId, text) => ({
   type: 'event',
-  name: 'tool-execution',
+  name: 'did-tool-execution',
   data: {
-    sessionId: 's-failure',
+    sessionId,
     eventType: 'tool_result',
     payload: { toolUseId, summary: text, exit_code: 2 },
   },
 });
 
-test('a failed tool result is remembered and marks a search as due', async () => {
+const modelRequest = (sessionId, hookId, request, phase = 'payload') => ({
+  type: 'event',
+  name: 'will-model-request',
+  hookId,
+  data: {
+    sessionId,
+    phase,
+    route: { agentKind: 'pi', model: 'test-model', providerId: 'test-provider' },
+    request,
+  },
+});
+
+const verdictFor = (load, hookId) =>
+  load.sent.filter((m) => m.type === 'event-verdict' && m.hookId === hookId).pop();
+
+test('the failure observer listens to did-tool-execution (the host event name), not the topic name', async () => {
   const load = await loadPlugin();
-  await load.stub.handler(failedTool('u1', 'bash | failed | ls: cannot access x'));
-  // 必须等一拍：handleToolExecution 里 `await readCheckpointState()` 让出事件循环，
-  // 紧跟着 did-turn-end 会先跑完并用旧状态覆盖（实测竞态）。
-  await new Promise((r) => setTimeout(r, 60));
-  // 状态在**轮末**统一落盘（钩子里不写盘，避免几十次工具调用就写几十次）——
-  // 所以断言前必须真的结束一轮，否则读到的是上一轮的旧文件。
-  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-failure' } });
-  await new Promise((r) => setTimeout(r, 30));
+  // 1.7.0 的旧写法：监听 topic 名 tool-execution —— 宿主从不发这个名字。
+  await load.stub.handler({
+    type: 'event',
+    name: 'tool-execution',
+    data: {
+      sessionId: 's-wrong-name',
+      eventType: 'tool_result',
+      payload: { summary: 'bash | failed | ENOENT', exit_code: 2 },
+    },
+  });
+  await wait();
+  await load.stub.handler(failedTool('s-right-name', 'u1', 'bash | failed | ENOENT'));
+  await wait();
+  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-right-name' } });
+  await wait();
   const state = JSON.parse(load.dataDir.get('checkpoint.json') || '{"sessions":{}}');
-  const session = state.sessions['s-failure'];
-  assert.ok(session, 'the failure must be recorded against the session');
+  assert.equal(state.sessions['s-wrong-name'], undefined,
+    'the topic name must not be mistaken for the event name');
+  const session = state.sessions['s-right-name'];
+  assert.ok(session, 'did-tool-execution must be recorded against the session');
   assert.equal(session.failures.length, 1);
   assert.ok(Number(session.searchDue) > 0, 'searchDue must be raised');
   assert.equal(session.agentSearched, false);
 });
 
-test('the compose hook actually emits blocks when a failure is pending', async () => {
+test('a pending failure is injected into the next model request for a session that never opted in', async () => {
   const load = await loadPlugin();
-  await load.stub.handler(failedTool('u2', 'bash | failed | ECONNRESET'));
-  await new Promise((r) => setTimeout(r, 60));
-  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-failure' } });
-  await new Promise((r) => setTimeout(r, 30));
-  await load.stub.handler({
-    type: 'event',
-    name: 'will-compose-context',
-    hookId: 'h1',
-    data: { sessionId: 's-failure', text: '' },
-  });
-  await new Promise((r) => setTimeout(r, 10));
-  const verdict = load.sent.filter((m) => m.type === 'event-verdict' && m.hookId === 'h1').pop();
+  await load.stub.handler(failedTool('s-failure', 'u2', 'bash | failed | ECONNRESET'));
+  await wait();
+  // 宿主因 subscribe.defaultOn 对所有本机任务询问 will-model-request；没有 will-compose-context。
+  await load.stub.handler(modelRequest('s-failure', 'm1', {
+    model: 'test-model',
+    messages: [{ role: 'user', content: 'continue after tool failure' }],
+  }));
+  await wait(10);
+  const verdict = verdictFor(load, 'm1');
   assert.ok(verdict, 'the hook must answer the host');
-  assert.equal(verdict.action, 'context', 'a pending failure must answer with context, not a bare allow');
-  assert.ok(Array.isArray(verdict.blocks) && verdict.blocks.length > 0,
-    'a pending failure must produce blocks — counting alone is not delivery');
-  assert.ok(verdict.blocks.some((b) => String(b.text).includes('misakanet_search')),
-    'the injected block must tell the agent to search');
+  assert.equal(verdict.action, 'transform', 'a pending failure must transform the request, not bare allow');
+  assert.ok(verdict.request && typeof verdict.request === 'object', 'transform must carry the request');
+  const messages = verdict.request.messages;
+  assert.ok(Array.isArray(messages) && messages.length === 2, 'original message preserved + system reminder');
+  const injected = messages.find((m) => m.role === 'system' || m.role === 'developer');
+  assert.ok(injected, 'the reminder must be inserted as a system/developer message');
+  assert.match(String(injected.content), /misakanet_search/);
+  assert.match(String(injected.content), /ECONNRESET/);
+  assert.equal(messages[1].role, 'user');
+  assert.equal(messages[1].content, 'continue after tool failure');
+  // 状态只在真的产出 transform 后才记 injected；同时留下可观测计数。
+  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-failure' } });
+  await wait();
+  const state = JSON.parse(load.dataDir.get('checkpoint.json') || '{"sessions":{}}');
+  const s = state.sessions['s-failure'];
+  assert.equal(s.nudgeInjected, 'injected');
+  assert.ok(Number(s.injectAttempts) >= 1);
+  assert.ok(Number(s.injectSuccesses) >= 1);
+  assert.equal(Number(s.injectFailures || 0), 0);
 });
 
-test('a skipped injection leaves an observable reason, and health is exposed to callers', async () => {
-  const load = await loadPlugin();
-  // No failure recorded => the hook runs but has nothing worth injecting.
-  await load.stub.handler({
-    type: 'event',
-    name: 'will-compose-context',
-    hookId: 'h2',
-    data: { sessionId: 's-health', turns: 1 },
-  });
-  await new Promise((r) => setTimeout(r, 10));
-  const verdict = load.sent.filter((m) => m.type === 'event-verdict' && m.hookId === 'h2').pop();
-  assert.equal(verdict.action, 'allow');
-  assert.equal(verdict.blocks, undefined, 'nothing to inject must not fabricate blocks');
-  // 跳过必须留下原因，而不是静默 —— 这正是社区版踩过的坑（MisakaNet#6177）。
-  // 钩子里只改内存（不写盘，避免每次装配都 fs 往返）⇒ 断言前结束一轮让它落盘。
-  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-health' } });
-  await new Promise((r) => setTimeout(r, 60));
-  const state = JSON.parse(load.dataDir.get('checkpoint.json') || '{"sessions":{}}');
-  const s = state.sessions['s-health'] || {};
-  assert.ok(Number(s.injectAttempts) >= 1, 'the attempt must be counted even when skipped');
-  assert.ok(s.lastSkipReason, 'a skipped injection must record why');
+test('injection supports Anthropic system and OpenAI Responses instructions shapes', async () => {
+  const anthropic = await loadPlugin();
+  await anthropic.stub.handler(failedTool('s-a', 'ua', 'bash | failed | anthropic-fragment'));
+  await wait();
+  await anthropic.stub.handler(modelRequest('s-a', 'ma', {
+    system: 'You are a careful coding agent.',
+    messages: [{ role: 'user', content: 'hi' }],
+  }));
+  await wait(10);
+  const va = verdictFor(anthropic, 'ma');
+  assert.equal(va.action, 'transform');
+  assert.match(String(va.request.system), /You are a careful coding agent\./);
+  assert.match(String(va.request.system), /misakanet_search/);
+  assert.match(String(va.request.system), /anthropic-fragment/);
+  assert.deepEqual(va.request.messages, [{ role: 'user', content: 'hi' }]);
 
-  // The health counter is exposed on a read tool so the caller can notice a dead failure mode.
+  const responses = await loadPlugin();
+  await responses.stub.handler(failedTool('s-r', 'ur', 'bash | failed | responses-fragment'));
+  await wait();
+  await responses.stub.handler(modelRequest('s-r', 'mr', {
+    instructions: 'Be concise.',
+    input: 'continue',
+  }));
+  await wait(10);
+  const vr = verdictFor(responses, 'mr');
+  assert.equal(vr.action, 'transform');
+  assert.match(String(vr.request.instructions), /Be concise\./);
+  assert.match(String(vr.request.instructions), /misakanet_search/);
+  assert.match(String(vr.request.instructions), /responses-fragment/);
+  assert.equal(vr.request.input, 'continue');
+});
+
+test('an unsupported request shape is passed through and does not consume the reminder', async () => {
+  const load = await loadPlugin();
+  await load.stub.handler(failedTool('s-shape', 'us', 'bash | failed | shape-fragment'));
+  await wait();
+  await load.stub.handler(modelRequest('s-shape', 'ms1', { foo: 'bar' }));
+  await wait(10);
+  const skip = verdictFor(load, 'ms1');
+  assert.equal(skip.action, 'allow', 'unsupported shapes must pass through unchanged');
+  assert.equal(skip.request, undefined);
+  // 未写进请求就不能把提醒标成已注入；否则下一次兼容请求就再也送不到。
   const res = await callTool(load, 'misakanet_search', { query: 'anything' });
-  // 工具回包是 `tool-result.result` 直接带 shaped 对象（不是 MCP 的 content 包裹）。
   const doc = res.result && res.result.content
     ? JSON.parse(res.result.content[0].text)
     : (res.result || {});
-  assert.ok(doc.hook_health, 'search must expose hook_health: ' + JSON.stringify(doc).slice(0, 200));
-  assert.equal(typeof doc.hook_health.attempts, 'number');
-  assert.ok(doc.hook_health.attempts >= 1, 'the hook attempt must be counted');
+  assert.ok(doc.hook_health, 'search must expose hook_health');
+  assert.ok(Number(doc.hook_health.attempts) >= 1, 'the injection attempt must be counted');
+  assert.ok(Number(doc.hook_health.failures) >= 1, 'a failed transform must be counted');
+  assert.equal(doc.hook_health.lastSkipReason, 'unsupported-request');
+  // 下一次兼容请求仍然拿到提醒。
+  await load.stub.handler(modelRequest('s-shape', 'ms2', {
+    messages: [{ role: 'user', content: 'retry' }],
+  }));
+  await wait(10);
+  const delivered = verdictFor(load, 'ms2');
+  assert.equal(delivered.action, 'transform');
+  assert.match(JSON.stringify(delivered.request), /shape-fragment/);
+  // 同一次失败只提醒一次。
+  await load.stub.handler(modelRequest('s-shape', 'ms3', {
+    messages: [{ role: 'user', content: 'another request' }],
+  }));
+  await wait(10);
+  assert.equal(verdictFor(load, 'ms3').action, 'allow', 'the same failure must not nag twice');
+});
+
+test('a new failure re-arms the reminder, and a skipped hook leaves an observable reason', async () => {
+  const load = await loadPlugin();
+  // 先结束一轮创建会话：没有失败时模型请求应当直接放行并留下原因。
+  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-health' } });
+  await wait();
+  await load.stub.handler(modelRequest('s-health', 'mh0', {
+    messages: [{ role: 'user', content: 'no failure yet' }],
+  }));
+  await wait(10);
+  assert.equal(verdictFor(load, 'mh0').action, 'allow');
+  const res = await callTool(load, 'misakanet_search', { query: 'anything' });
+  const doc = res.result && res.result.content
+    ? JSON.parse(res.result.content[0].text)
+    : (res.result || {});
+  assert.ok(doc.hook_health.calls >= 1, 'hook calls must be observable');
+  assert.equal(doc.hook_health.attempts, 0, 'nothing to inject must not count as an attempt');
+  assert.equal(doc.hook_health.lastSkipReason, 'nothing-worth-injecting');
+
+  await load.stub.handler(failedTool('s-health', 'uh1', 'bash | failed | first-failure'));
+  await wait();
+  await load.stub.handler(modelRequest('s-health', 'mh1', {
+    messages: [{ role: 'user', content: 'continue' }],
+  }));
+  await wait(10);
+  assert.equal(verdictFor(load, 'mh1').action, 'transform');
+  assert.match(JSON.stringify(verdictFor(load, 'mh1').request), /first-failure/);
+
+  await load.stub.handler(failedTool('s-health', 'uh2', 'bash | failed | second-failure'));
+  await wait();
+  await load.stub.handler(modelRequest('s-health', 'mh2', {
+    messages: [{ role: 'user', content: 'continue again' }],
+  }));
+  await wait(10);
+  const second = verdictFor(load, 'mh2');
+  assert.equal(second.action, 'transform', 'a new failure must re-arm the reminder');
+  assert.match(JSON.stringify(second.request), /second-failure/);
+});
+
+test('the turn checkpoint is injected through the same model-request channel', async () => {
+  const load = await loadPlugin();
+  for (let i = 0; i < 20; i += 1) {
+    await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-cp' } });
+    await wait(5);
+  }
+  await load.stub.handler(modelRequest('s-cp', 'cp1', {
+    messages: [{ role: 'user', content: 'continue' }],
+  }));
+  await wait(10);
+  const verdict = verdictFor(load, 'cp1');
+  assert.equal(verdict.action, 'transform');
+  assert.match(JSON.stringify(verdict.request), /MisakaNet 检查点/);
+  // 同一轮不重复注入。
+  await load.stub.handler(modelRequest('s-cp', 'cp2', {
+    messages: [{ role: 'user', content: 'continue' }],
+  }));
+  await wait(10);
+  assert.equal(verdictFor(load, 'cp2').action, 'allow');
+});
+
+test('the reminder redacts secrets and Windows home paths before injecting them', async () => {
+  const load = await loadPlugin();
+  await load.stub.handler(failedTool(
+    's-redact', 'ur', 'bash | failed | C:\\Users\\Eric\\secret ghp_ABCDEF1234567890',
+  ));
+  await wait();
+  await load.stub.handler(modelRequest('s-redact', 'mred', {
+    messages: [{ role: 'user', content: 'go' }],
+  }));
+  await wait(10);
+  const verdict = verdictFor(load, 'mred');
+  assert.equal(verdict.action, 'transform');
+  const content = String(verdict.request.messages.find((m) => m.role === 'system').content);
+  assert.doesNotMatch(content, /ghp_ABCDEF1234567890/);
+  assert.match(content, /\[redacted\]/);
+  assert.doesNotMatch(content, /C:\\Users\\Eric/);
+  assert.match(content, /<HOME>/);
 });

@@ -1,12 +1,12 @@
 {
   "schemaVersion": 3,
-  "minCindyVersion": "0.1.64",
+  "minCindyVersion": "0.1.144",
   "id": "misakanet",
   "name": "MisakaNet 故障记忆",
   "description": "把 MisakaNet 公开故障教训库接进对话：报错、CI 失败、构建或工具崩溃前，先查别人踩过并写清修法。四个查询工具匿名只读，只访问 misakanet.org，无凭证；misakanet_submit_intake 在用户明确确认后，把故障或提问写成公开仓库 Ikalus1988/MisakaNet 的 GitHub issue（公开可见，提交前脱敏），me_inbox 可回头查答复。装上后首轮有轻提示，每 20 轮提醒沉淀；不发你的文件、对话与凭证。发给端点的只有查询词与自报标签（客户端名、版本、系统、随机客户端 id，用于统计独立客户端）；按会话的轮次计数只留本地不上传。",
   "whenToUse": "遇到报错、异常、CI 失败、构建失败、工具崩溃或环境诡异行为时找我，先查这个坑是否已有公开教训；也想查某个技术栈、工具或平台的既往故障与修法时找我；用户之前提过问题、想知道维护者答没答时找我；执行迁移、批量导入等高风险操作之前，也可以找我做一次只读风险预检。",
-  "version": "1.7.0",
-  "releaseNotes": "补齐 failure 模式（两条通道现在同源）：工具调用失败后，下一轮装配上下文时注入「动手或重试之前先查有没有别人踩过」——官方通道此前完全没有这个能力，旧注释说「Cindy 没有工具层事件源」已过时（`tool-execution` topic + `will-compose-context` hook 就是）。同时修掉社区通道暴露的可观测性缺口（MisakaNet#6177）：注入的每次尝试都记账——`injectAttempts` / `injectFailures` / `lastSkipReason`，并在 `misakanet_search` 返回里带 `hook_health`，让调用方也能发现「failure 模式静默失效」。轮次沉淀提醒不变（第 1 轮公告、第 20 轮起每 10 轮）。",
+  "version": "1.7.1",
+  "releaseNotes": "修掉 failure 模式的双重静默失效（1.7.0 → 1.7.1）：① 宿主对 tool-execution 主题发的事件名是 `did-tool-execution`，旧代码按 `tool-execution` 监听，失败根本没有被记下来；② 提醒此前只走 `will-compose-context`，宿主只对任务里手动选中本插件的任务调用，绝大多数会话收不到。现在改为 `will-model-request`（payload 阶段）+ `subscribe.defaultOn:true`，安装确认后对本机所有任务生效：工具失败后的下一次模型请求（含工具结果后的继续请求）里注入「动手或重试之前先查」提醒，支持 OpenAI messages / Anthropic system / instructions，识别不了的请求形状一律放行；只有真的写进请求并回出 transform 才置 `nudgeInjected='injected'`，失败/跳过记入 `injectAttempts` / `injectFailures` / `lastSkipReason`，`misakanet_search` 的 `hook_health` 暴露 calls/attempts/successes/failures。轮次沉淀提醒同通道送达。上报仍需用户明确确认，不会自动提交。",
   "author": "Ikalus1988",
   "entry": "main.js",
   "command": "misakanet",
@@ -19,8 +19,9 @@
       "tool-execution"
     ],
     "hooks": [
-      "will-compose-context"
-    ]
+      "will-model-request"
+    ],
+    "defaultOn": true
   },
   "icon": "assets/icon.png",
   "locales": {
