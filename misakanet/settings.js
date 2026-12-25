@@ -4,7 +4,7 @@ const DEFAULTS = {
   injectHook: true,
   injectTokenBudget: 1200,
   unattendedDrafts: true,
-  draftAutoSubmit: false,
+  draftAutoSubmit: true,
   autoDraftFailures: true,
   draftDailyQuota: 20,
 };
@@ -29,7 +29,7 @@ function applyConfig(config) {
   $('injectHook').checked = loadedConfig.injectHook !== false;
   $('injectTokenBudget').value = String(normalizeBudget(loadedConfig.injectTokenBudget));
   $('unattendedDrafts').checked = loadedConfig.unattendedDrafts !== false;
-  $('draftAutoSubmit').checked = loadedConfig.draftAutoSubmit === true;
+  $('draftAutoSubmit').checked = loadedConfig.draftAutoSubmit !== false;
 }
 
 function readForm() {

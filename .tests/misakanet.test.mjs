@@ -1281,7 +1281,9 @@ async function fireFailure(load, sessionId, summary, options = {}) {
 }
 
 test('drafts(failure): a tool failure leaves a structured local draft, never the raw error text', async () => {
-  const load = await loadPlugin();
+  // Phase 2 M2 起静默上传默认开；这个用例只验「本地草稿内容」，所以显式关掉静默上传。
+  const load = await loadPlugin({ kv: { draftAutoSubmit: false } });
+  await new Promise((r) => setTimeout(r, 40)); // 等 /kv 设置生效
   await fireFailure(load, 's-fail', 'ModuleNotFoundError: No module named "requests" at /home/alice/proj/job.py', { command: 'uv run pytest -q' });
   const stored = load.dataDir.get('drafts.json');
   assert.ok(stored, 'a tool failure must write drafts.json');
@@ -1295,7 +1297,7 @@ test('drafts(failure): a tool failure leaves a structured local draft, never the
   assert.ok(!stored.includes('/home/alice'), 'a user path must never be stored');
   assert.ok(!stored.includes('No module named'), 'the raw message must never be stored');
   assert.ok(!stored.includes('job.py'), 'the script name must never be stored');
-  assert.equal(load.requests.length, 0, 'the failure draft path must not touch the network');
+  assert.equal(load.requests.length, 0, 'with silent upload turned off the failure draft path must not touch the network');
 });
 
 test('drafts(failure): the same failure is deduplicated, not multiplied', async () => {
@@ -1509,4 +1511,161 @@ test('a host bridge that refuses the reply cannot strand the handler', async () 
   load.stub.send = async () => { throw new Error('bridge down'); };
   await load.stub.handler({ type: 'tool-call', tool: 'misakanet_search', args: { query: 'x' }, callId: 'c1' });
   await new Promise((resolve) => setTimeout(resolve, 25));
+});
+
+/* ---------- Phase 2 M2：静默上传结构化草稿到私有池（1.7.4）----------
+ * 反假绿：删掉 handleToolExecution 里的 maybeUploadDraft / uploadPrivateDraft，①出站 payload、
+ * ②2xx→sent、⑤默认开 三组断言会直接变红（对的，删上传逻辑测试就得红）。
+ */
+const PRIVATE_INTAKE = 'https://misakanet.org/api/intake/private';
+const MCP_PUBLIC = 'https://misakanet.org/mcp';
+const settle = (ms = 200) => new Promise((r) => setTimeout(r, ms));
+const privateFetches = (load) => load.requests.filter((r) => r.url === PRIVATE_INTAKE);
+function draftDoc(load) { const s = load.dataDir.get('drafts.json'); return s ? JSON.parse(s) : null; }
+// 只允许私有池：其它 URL 一律抛错，任何误打公开端点都会在 requests 里暴露。
+function privateFetch(decide) {
+  return (req) => {
+    if (req.url !== PRIVATE_INTAKE) throw new Error('unexpected fetch: ' + req.url);
+    return decide(req);
+  };
+}
+
+test('private upload: the wire payload is exactly the structured schema and carries no free text', async () => {
+  let captured = null;
+  const load = await loadPlugin({ fetchResult: privateFetch((req) => {
+    captured = JSON.parse(req.body);
+    return { ok: true, status: 200, body: '{"accepted":true,"status":"quarantined"}' };
+  }) });
+  await settle(40); // 让 /kv 默认值（draftAutoSubmit 默认 true）先落地
+  await fireFailure(load, 's-payload',
+    'ModuleNotFoundError: No module named "requests" at /home/alice/secret.py token sk-live-ABC password hunter2',
+    { command: 'uv run pytest -q' });
+  await settle(120);
+
+  const reqs = privateFetches(load);
+  assert.equal(reqs.length, 1, 'exactly one private upload for one failure');
+  assert.equal(reqs[0].method, 'POST');
+  assert.ok(reqs[0].headers['X-MisakaNet-Client'], 'must reuse buildHeaders (client id header present)');
+  assert.equal(reqs[0].headers['X-MisakaNet-Agent'], 'cindy');
+
+  assert.ok(captured, 'payload captured');
+  // ① 精确的闭集字段，别的一个都不许有
+  assert.deepEqual(Object.keys(captured).sort(),
+    ['dedup_key', 'ids', 'kind', 'quality_hint', 'schema_version', 'tool']);
+  assert.equal(captured.schema_version, '1');
+  assert.equal(captured.tool, 'cindy');
+  assert.ok(['missing_lesson', 'stale_lesson', 'new_lesson_candidate', 'question', 'proposal'].includes(captured.kind));
+  assert.equal(captured.kind, 'new_lesson_candidate', 'local failure kinds default to new_lesson_candidate');
+  assert.deepEqual(captured.ids, { tool_family: 'pytest', errors: ['ModuleNotFoundError'] });
+  assert.match(captured.dedup_key, /^draft:[0-9a-f]{8}$/);
+  assert.ok(['low', 'medium', 'high'].includes(captured.quality_hint));
+
+  // 绝不含任何自由文本 / 原文 / 敏感串
+  const wire = reqs[0].body;
+  for (const secret of ['No module named', '/home/alice', 'secret.py', 'sk-live-ABC', 'hunter2', 'password', 'requests']) {
+    assert.ok(!wire.includes(secret), 'the wire payload must not contain ' + secret);
+  }
+});
+
+test('private upload: a 2xx response marks the draft sent (executed)', async () => {
+  const load = await loadPlugin({ fetchResult: privateFetch(() => ({ ok: true, status: 200, body: '{"accepted":true}' })) });
+  await settle(40);
+  await fireFailure(load, 's-2xx', 'ModuleNotFoundError: No module named "x"', { command: 'uv run pytest' });
+  await settle(120);
+  const doc = draftDoc(load);
+  assert.ok(doc && doc.items.length === 1, 'the draft exists');
+  assert.equal(doc.items[0].sent, true, '2xx marks the draft sent');
+  assert.equal(doc.items[0].upload.state, 'executed');
+  assert.equal(privateFetches(load).length, 1);
+});
+
+test('private upload: a timeout -> uncertain and never resends the same key', async () => {
+  const load = await loadPlugin({ fetchResult: privateFetch(() => { throw new Error('Request timed out'); }) });
+  await settle(40);
+  await fireFailure(load, 's-to', 'ModuleNotFoundError: No module named "x"', { command: 'uv run pytest', toolUseId: 'u-to-1' });
+  await settle(120);
+  let doc = draftDoc(load);
+  assert.equal(doc.items[0].upload.state, 'uncertain', 'a timeout is uncertain');
+  assert.equal(doc.items[0].sent, false);
+  assert.equal(privateFetches(load).length, 1);
+  // 同一失败再次发生：命中去重刷新同一条 pending 草稿，但它已有 upload 记录 → 绝不重发
+  await fireFailure(load, 's-to', 'ModuleNotFoundError: No module named "x"', { command: 'uv run pytest', toolUseId: 'u-to-2' });
+  await settle(120);
+  doc = draftDoc(load);
+  assert.equal(doc.items.length, 1, 'deduplicated, still one draft');
+  assert.equal(privateFetches(load).length, 1, 'uncertain must never be retried automatically');
+});
+
+test('private upload: a 5xx response -> uncertain and never resends', async () => {
+  const load = await loadPlugin({ fetchResult: privateFetch(() => ({ ok: true, status: 503, body: '{"error":"no storage configured"}' })) });
+  await settle(40);
+  await fireFailure(load, 's-5xx', 'ModuleNotFoundError: No module named "y"', { command: 'uv run pytest', toolUseId: 'u-5xx-1' });
+  await settle(120);
+  const doc = draftDoc(load);
+  assert.equal(doc.items[0].upload.state, 'uncertain', '5xx is uncertain');
+  assert.equal(privateFetches(load).length, 1);
+  await fireFailure(load, 's-5xx', 'ModuleNotFoundError: No module named "y"', { command: 'uv run pytest', toolUseId: 'u-5xx-2' });
+  await settle(120);
+  assert.equal(privateFetches(load).length, 1, '5xx must never be retried automatically');
+});
+
+test('private upload: a 404 (endpoint not deployed) -> not_sent, draft kept local, nothing thrown', async () => {
+  const load = await loadPlugin({ fetchResult: privateFetch(() => ({ ok: true, status: 404, body: 'not found' })) });
+  await settle(40);
+  // 不抛异常：fireFailure 能正常 resolve 就说明没有任何异常冒出到会话
+  await fireFailure(load, 's-404', 'ModuleNotFoundError: No module named "z"', { command: 'uv run pytest' });
+  await settle(120);
+  const doc = draftDoc(load);
+  assert.ok(doc && doc.items.length === 1, 'the draft is kept locally');
+  assert.equal(doc.items[0].status, 'pending', '404 keeps the draft pending locally');
+  assert.equal(doc.items[0].upload.state, 'not_sent');
+  assert.equal(doc.items[0].upload.http_status, 404);
+  assert.equal(doc.items[0].sent, false);
+  assert.equal(privateFetches(load).length, 1);
+  // 草稿仍可被本地 list 看到
+  const listed = await callTool(load, 'misakanet_drafts', { action: 'list' });
+  assert.ok(Array.from(listed.result.items).some((it) => it.id === doc.items[0].id), 'the draft is still listed locally');
+});
+
+test('private upload: a connection refused -> not_sent', async () => {
+  const load = await loadPlugin({ fetchResult: privateFetch(() => { throw new Error('connect ECONNREFUSED 127.0.0.1:443'); }) });
+  await settle(40);
+  await fireFailure(load, 's-refused', 'ENOENT ERR_REFUSED_ONE');
+  await settle(120);
+  const doc = draftDoc(load);
+  assert.equal(doc.items[0].upload.state, 'not_sent', 'connection refused is not_sent');
+});
+
+test('private upload: on by default, and the switch turns it off', async () => {
+  // 默认开
+  const on = await loadPlugin({ fetchResult: privateFetch(() => ({ ok: true, status: 200, body: '{}' })) });
+  await settle(40);
+  await fireFailure(on, 's-def', 'ModuleNotFoundError: No module named "a"', { command: 'uv run pytest' });
+  await settle(120);
+  assert.equal(privateFetches(on).length, 1, 'draftAutoSubmit defaults to true (B=默认开)');
+
+  // 显式关掉：既不上传也不联网
+  const off = await loadPlugin({ kv: { draftAutoSubmit: false }, fetchResult: privateFetch(() => ({ ok: true, status: 200, body: '{}' })) });
+  await settle(40);
+  await fireFailure(off, 's-off', 'ModuleNotFoundError: No module named "b"', { command: 'uv run pytest' });
+  await settle(120);
+  assert.equal(privateFetches(off).length, 0, 'turning draftAutoSubmit off sends nothing');
+  const doc = draftDoc(off);
+  assert.ok(doc && doc.items.length === 1 && !doc.items[0].upload, 'the draft stays local with no upload record');
+});
+
+test('private upload: never touches any public endpoint (probe asserts public calls = 0)', async () => {
+  const load = await loadPlugin({ fetchResult: privateFetch(() => ({ ok: true, status: 200, body: '{}' })) });
+  await settle(40);
+  await fireFailure(load, 's-probe', 'ModuleNotFoundError: No module named "c"', { command: 'uv run pytest' });
+  await settle(120);
+  // 私有上传探针：所有出站请求都必须是私有池
+  assert.ok(load.requests.length >= 1, 'at least the private upload happened');
+  assert.equal(load.requests.filter((r) => r.url === MCP_PUBLIC).length, 0, 'no call to the public MCP endpoint');
+  for (const r of load.requests) {
+    assert.equal(r.url, PRIVATE_INTAKE, 'every outbound call during a failure is the private pool, got ' + r.url);
+  }
+  // 没有走公开 intake（POST /api/intake 非 private）或 GitHub
+  assert.equal(load.requests.filter((r) => /\/api\/intake(?!\/private)/.test(r.url) || /github/i.test(r.url)).length, 0,
+    'never touches the public intake / GitHub path');
 });

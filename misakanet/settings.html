@@ -20,7 +20,7 @@
   <div style="font-weight:600;margin-bottom:2px">无人值守草稿</div>
   <div style="color:var(--text-secondary,#6b6b6b);font-size:12px;margin-bottom:6px">
     无人值守会话里，把工具失败 / 零命中 / 闭环只留结构化线索到本机草稿（不含原文，最多 100 条）。
-    草稿只是本地结构化记录，不代表公开、也不会自动外发；公开提交仍需用户逐条确认。
+    草稿只是本地结构化记录，不代表公开；公开提交（公开 GitHub issue）仍需用户逐条确认。
   </div>
   <label style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
     <input id="unattendedDrafts" type="checkbox" style="width:16px;height:16px">
@@ -28,9 +28,9 @@
   </label>
   <label style="display:flex;align-items:flex-start;gap:8px;margin-bottom:14px">
     <input id="draftAutoSubmit" type="checkbox" style="width:16px;height:16px;margin-top:2px">
-    <span>草稿自动提交（预留开关，当前版本不发送）<br>
+    <span>静默上传到 MisakaNet 私有池（不公开、不含原文、无确认卡）<br>
       <span style="color:var(--text-secondary,#6b6b6b);font-size:12px">
-      仅本地结构化草稿，不代表公开、不会自动外发，也不联网；真正公开提交仍必须走 misakanet_submit_intake 的确认卡并由用户点击。
+      默认开。无人值守失败草稿会静默发给 MisakaNet 的私有池（只传结构化字段：工具族/错误类别/错误标识符，绝不含原文或命令）；私有池不公开、不建公开 issue，失败一律 fail-closed（不上报、不重试风暴）。可随时关掉；关掉后草稿只留本机。真正公开发布仍必须走 misakanet_submit_intake 的确认卡并由用户点击。
       </span></span>
   </label>
 
