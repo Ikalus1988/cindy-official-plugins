@@ -1065,7 +1065,7 @@ test('the tracked session list stays bounded', async () => {
 
 const failedTool = (toolUseId, text) => ({
   type: 'event',
-  name: 'tool-execution',
+  name: 'did-tool-execution',
   data: {
     sessionId: 's-failure',
     eventType: 'tool_result',
@@ -1111,6 +1111,78 @@ test('the compose hook actually emits blocks when a failure is pending', async (
     'a pending failure must produce blocks — counting alone is not delivery');
   assert.ok(verdict.blocks.some((b) => String(b.text).includes('misakanet_search')),
     'the injected block must tell the agent to search');
+});
+
+test('the failure observer ignores a topic-named tool-execution event (anti-false-green)', async () => {
+  // 宿主对 `tool-execution` 主题发的实际事件名是 `did-tool-execution`；topic 名本身不会作为事件到达。
+  // 这条锁住“把监听写回 topic 名”的回归：那种写法若测试也发 topic 名就会假绿，真机却一次不触发。
+  const load = await loadPlugin();
+  await load.stub.handler({
+    type: 'event', name: 'tool-execution',
+    data: { sessionId: 's-topic', eventType: 'tool_result', payload: { toolUseId: 't1', summary: 'bash failed ECONNRESET', exit_code: 2 } },
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-topic' } });
+  await new Promise((r) => setTimeout(r, 30));
+  const state = JSON.parse(load.dataDir.get('checkpoint.json') || '{"sessions":{}}');
+  const s = state.sessions['s-topic'] || {};
+  assert.equal((s.failures || []).length, 0, 'a topic-named event must not be recorded as a failure');
+  assert.ok(!(Number(s.searchDue) > 0), 'a topic-named event must not arm the reminder');
+});
+
+test('a pending failure is injected through will-model-request, and the attempt is observable', async () => {
+  const load = await loadPlugin();
+  await load.stub.handler(failedTool('u3', 'bash | failed | ECONNRESET'));
+  await new Promise((r) => setTimeout(r, 60));
+  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-failure' } });
+  await new Promise((r) => setTimeout(r, 30));
+  await load.stub.handler({
+    type: 'event', name: 'will-model-request', hookId: 'hm1',
+    data: { sessionId: 's-failure', phase: 'payload', request: { messages: [{ role: 'user', content: 'hi' }] } },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const verdict = load.sent.filter((m) => m.type === 'event-verdict' && m.hookId === 'hm1').pop();
+  assert.ok(verdict, 'the model-request hook must answer the host');
+  assert.equal(verdict.action, 'transform', 'a pending failure must transform the model request');
+  assert.ok(JSON.stringify(verdict.request).includes('misakanet_search'), 'the injected request must tell the agent to search');
+  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-failure' } });
+  await new Promise((r) => setTimeout(r, 30));
+  const state = JSON.parse(load.dataDir.get('checkpoint.json') || '{"sessions":{}}');
+  const s = state.sessions['s-failure'];
+  assert.equal(s.nudgeInjected, 'injected');
+  assert.ok(Number(s.injectSuccesses) >= 1, 'a transform through will-model-request must be counted as a success');
+  assert.ok(Number(s.injectAttempts) >= 1, 'the injection attempt must be counted');
+});
+
+test('an unsupported request shape does not consume the failure reminder (it stays armed for the next request)', async () => {
+  const load = await loadPlugin();
+  await load.stub.handler(failedTool('u4', 'bash | failed | ECONNRESET'));
+  await new Promise((r) => setTimeout(r, 60));
+  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-failure' } });
+  await new Promise((r) => setTimeout(r, 30));
+  // 无法识别的请求形状：只能 allow，不能把提醒标成“已注入”。
+  await load.stub.handler({
+    type: 'event', name: 'will-model-request', hookId: 'hm2',
+    data: { sessionId: 's-failure', phase: 'payload', request: { foo: 'bar' } },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const v1 = load.sent.filter((m) => m.type === 'event-verdict' && m.hookId === 'hm2').pop();
+  assert.equal(v1.action, 'allow');
+  await load.stub.handler({ type: 'event', name: 'did-turn-end', data: { sessionId: 's-failure' } });
+  await new Promise((r) => setTimeout(r, 30));
+  let state = JSON.parse(load.dataDir.get('checkpoint.json') || '{"sessions":{}}');
+  let s = state.sessions['s-failure'];
+  assert.notEqual(s.nudgeInjected, 'injected', 'an unsupported request must not consume the reminder');
+  assert.ok(Number(s.injectFailures) >= 1, 'the failed attempt must be counted');
+  assert.equal(s.lastSkipReason, 'unsupported-request');
+  // 下一次兼容请求仍能补发这条提醒。
+  await load.stub.handler({
+    type: 'event', name: 'will-model-request', hookId: 'hm3',
+    data: { sessionId: 's-failure', phase: 'payload', request: { messages: [{ role: 'user', content: 'hi' }] } },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const v2 = load.sent.filter((m) => m.type === 'event-verdict' && m.hookId === 'hm3').pop();
+  assert.equal(v2.action, 'transform', 'the reminder must still be delivered on the next compatible request');
 });
 
 test('a skipped injection leaves an observable reason, and health is exposed to callers', async () => {
@@ -1252,12 +1324,12 @@ test('get_lesson: --proxy is not mistaken for a mysql -p password; code identifi
 test('handleToolExecution: failure store gets pytest from uv run pytest, not other', async () => {
   const load = await loadPlugin();
   await load.stub.handler({
-    type: 'event', name: 'tool-execution',
+    type: 'event', name: 'did-tool-execution',
     data: { sessionId: 's-family', eventType: 'tool_use', payload: { toolUseId: 'u-family', toolName: 'exec_command', input: { command: 'cd repo && uv run pytest -q' } } },
   });
   await new Promise((r) => setTimeout(r, 20));
   await load.stub.handler({
-    type: 'event', name: 'tool-execution',
+    type: 'event', name: 'did-tool-execution',
     data: { sessionId: 's-family', eventType: 'tool_result', payload: { toolUseId: 'u-family', summary: 'pytest failed: 1 failed', exit_code: 1 } },
   });
   await new Promise((r) => setTimeout(r, 60));

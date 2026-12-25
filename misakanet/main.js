@@ -21,7 +21,7 @@ const FETCH_TIMEOUT_MS = 45000;
 // 它按不可逆外发处理，不确定态只能提示先核对远端状态。
 const READ_TIMEOUT_MS = 20000;
 const READ_RETRY_BACKOFF_MS = 400;
-const PLUGIN_VERSION = '1.7.1';
+const PLUGIN_VERSION = '1.7.2';
 
 /* 客户端标识：每台机器一个稳定 id。
  * 端点会把 X-MisakaNet-Client salt-hash 进 search_signals.client_hint，而 client_hint 是
@@ -2916,14 +2916,6 @@ function buildInjectionBlocks(sessionId, userText) {
     return { blocks: [], skip: 'nothing-worth-injecting' };
   }
 
-  if (wantOffer) offer.injected = true;
-  if (wantReminder) session.nudgeInjected = 'injected';
-  if (wantCheckpoint) {
-    session.lastPromptedTurn = checkpoint.turn;
-    session.checkpointPending = checkpoint.turn;
-  }
-  if (wantPublish) session.publishCandidate.injected = true;
-
   const blocks = [];
   if (wantCheckpoint) {
     const lines = [];
@@ -2964,8 +2956,34 @@ function buildInjectionBlocks(sessionId, userText) {
 
   const fresh = blocks.filter((block) => !wasInjectedThisTurn(session, block.id));
   if (!fresh.length) return { blocks: [], skip: 'already-injected' };
-  markInjectedThisTurn(session, fresh.map((block) => block.id));
-  return { blocks: fresh };
+  return {
+    blocks: fresh,
+    wantReminder,
+    wantOffer,
+    wantCheckpoint,
+    checkpointTurn: checkpoint.turn,
+    wantPublish,
+  };
+}
+
+/**
+ * 只有「确实把内容交付给了宿主」之后才消耗提醒 / 水位线 / 去重记录。
+ * 早先在 buildInjectionBlocks 里就地消费是错的：will-model-request 的请求形状识别不了时
+ * （例如某些 provider 的自定义 body）会回 allow，提醒却被标成已注入，下一次兼容请求不再补发。
+ */
+function commitInjection(sessionId, built) {
+  if (!built || !Array.isArray(built.blocks) || !built.blocks.length) return;
+  const session = checkpointStateCache && checkpointStateCache.sessions
+    && checkpointStateCache.sessions[sessionId];
+  if (!session) return;
+  if (built.wantOffer && session.offer) session.offer.injected = true;
+  if (built.wantReminder) session.nudgeInjected = 'injected';
+  if (built.wantCheckpoint) {
+    session.lastPromptedTurn = built.checkpointTurn;
+    session.checkpointPending = built.checkpointTurn;
+  }
+  if (built.wantPublish && session.publishCandidate) session.publishCandidate.injected = true;
+  markInjectedThisTurn(session, built.blocks.map((block) => block.id));
 }
 
 /** 按优先级渲染，并严格截在总字符预算内（injectTokenBudget × 4）。 */
@@ -3045,6 +3063,7 @@ function handleComposeContext(msg) {
       answer('allow', null, 'budget-empty');
       return;
     }
+    commitInjection(sessionId, built);
     answer('context', blocks);
   } catch (error) {
     try {
@@ -3112,24 +3131,56 @@ function handleModelRequest(msg) {
     const payload = Object.assign({ type: 'event-verdict', hookId, action }, extra || {});
     void Promise.resolve(cindy.send(payload)).catch(() => {});
   };
+  const data = (msg && msg.data) || {};
+  const sessionId = asString(data.sessionId);
+  const session = checkpointStateCache && checkpointStateCache.sessions
+    ? checkpointStateCache.sessions[sessionId] : null;
   try {
-    const data = (msg && msg.data) || {};
+    // defaultOn 只进 payload 阶段；select 阶段一律 allow，保留任务原模型。
     if (data.phase !== 'payload') { answer('allow'); return; }
-    if (settingsCache.injectHook === false) { answer('allow'); return; }
-    const sessionId = asString(data.sessionId);
-    if (!sessionId || !checkpointStateCache || !requestSupportsContext(data.request)) {
+    if (settingsCache.injectHook === false) {
+      if (session) session.lastSkipReason = 'inject-disabled';
       answer('allow');
       return;
     }
+    if (!sessionId || !checkpointStateCache || !session) { answer('allow'); return; }
+    // 每次模型请求都记一次 hook 调用（廉价计数），但 injectAttempts 只在真有东西可注入时才算，
+    // 否则没有失败的普通会话每次请求都涨一格，health 会失真。
+    session.hookCalls = (Number(session.hookCalls) || 0) + 1;
     const built = buildInjectionBlocks(sessionId, '');
-    if (!built.blocks.length) { answer('allow'); return; }
+    if (!built.blocks.length) {
+      session.lastSkipReason = built.skip || 'nothing-worth-injecting';
+      answer('allow');
+      return;
+    }
+    session.injectAttempts = (Number(session.injectAttempts) || 0) + 1;
+    session.lastInjectAt = Date.now();
     const rendered = renderInjectionBlocks(built.blocks, injectionBudgetChars());
-    if (!rendered.length) { answer('allow'); return; }
+    if (!rendered.length) {
+      session.injectFailures = (Number(session.injectFailures) || 0) + 1;
+      session.lastSkipReason = 'budget-empty';
+      answer('allow');
+      return;
+    }
     const text = rendered.map((block) => block.text).join('\n');
     const request = injectContextIntoRequest(data.request, text);
-    if (!request) { answer('allow'); return; }
+    if (!request) {
+      // 请求形状识别不了：回 allow，且**不消耗**提醒/水位线——下一次兼容请求还能补发。
+      session.injectFailures = (Number(session.injectFailures) || 0) + 1;
+      session.lastSkipReason = 'unsupported-request';
+      answer('allow');
+      return;
+    }
+    session.injectSuccesses = (Number(session.injectSuccesses) || 0) + 1;
+    session.lastInjectBlocks = built.blocks.length;
+    session.lastSkipReason = null;
+    commitInjection(sessionId, built);
     answer('transform', { request });
   } catch (error) {
+    if (session) {
+      session.injectFailures = (Number(session.injectFailures) || 0) + 1;
+      session.lastSkipReason = 'hook-threw:' + String((error && error.message) || error).slice(0, 120);
+    }
     answer('allow');
   }
 }
@@ -3151,8 +3202,11 @@ cindy.onHostMessage(function (msg) {
   if (msg.type === 'event' && msg.name === 'did-turn-end') {
     handleTurnEnd(msg);
   }
-  // failure 模式：工具失败后记一笔，下一轮装配上下文时注入「重试前先查」。
-  if (msg.type === 'event' && msg.name === 'tool-execution') {
+  // failure 模式：工具失败后记一笔；宿主对 `tool-execution` 主题发的实际事件名是
+  // `did-tool-execution`（见宿主 plugin-tool-observation 参考与 0.1.206 app 校验 schema）。
+  // 旧代码监听 topic 名 `tool-execution` 永远收不到 —— failure 模式因此静默失效（假绿：
+  // 测试也发 topic 名所以看着是绿的，真机一次都不触发）。
+  if (msg.type === 'event' && msg.name === 'did-tool-execution') {
     void handleToolExecution(msg).catch(() => {});
     return;
   }
